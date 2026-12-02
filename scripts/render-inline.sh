@@ -23,16 +23,16 @@ fi
 
 render() {
   cat <<'HEAD'
-# Managed by dPanel. Version 1.
+# Managed by dPanel. Version 2.
 # dPanel starts this workflow when you deploy an application that builds on
 # GitHub Actions. It holds no secret: it proves itself to dPanel with
-# GitHub's OIDC token. Edit with care: dPanel needs the inputs, the
-# permissions and the steps below.
+# GitHub's OIDC token. It uploads the build to a draft release dPanel made
+# (contents: write); it runs only when dPanel dispatches it. Edit with care:
+# dPanel needs the inputs, the permissions and the steps below.
 #
 # Inline flavour: the whole dPanel build script is in this file (the same
 # script as dPanel-ID/build-action __DPANEL_BUILD_ACTION_VERSION__), so your
-# organisation can review it here and allow no third-party action. The only
-# action used is GitHub's own actions/upload-artifact, pinned to a full SHA.
+# organisation can review it here. It uses no action at all.
 name: dPanel build
 run-name: dPanel build ${{ inputs.build }}
 
@@ -58,7 +58,7 @@ on:
         default: '["ubuntu-24.04"]'
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 concurrency:
@@ -75,7 +75,7 @@ jobs:
       DPANEL_BUILD_ID: ${{ inputs.build }}
       DPANEL_BUILD_COMMIT: ${{ inputs.commit }}
       DPANEL_BUILD_NONCE: ${{ inputs.nonce }}
-      DPANEL_WORKFLOW_VERSION: "1"
+      DPANEL_WORKFLOW_VERSION: "2"
     steps:
       - name: Write the dPanel build script
         shell: bash
@@ -93,25 +93,9 @@ HEAD
           DPANEL_GITHUB_TOKEN: ${{ github.token }}
         run: bash "$RUNNER_TEMP/dpanel-build.sh" prepare
 
-      # GitHub's own action, pinned to the full commit SHA of v7.0.2.
-      - name: Upload the build
-        id: upload
-        if: steps.prepare.outputs.stopped != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.prepare.outputs.artifact-name }}
-          path: ${{ steps.prepare.outputs.archive-path }}
-          retention-days: ${{ steps.prepare.outputs.retention-days }}
-          compression-level: 0
-          if-no-files-found: error
-
       - name: Report to dPanel
         if: always()
         shell: bash
-        env:
-          DPANEL_UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
-          DPANEL_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          DPANEL_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
         run: bash "$RUNNER_TEMP/dpanel-build.sh" report
 TAIL
 }

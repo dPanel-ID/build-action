@@ -16,14 +16,14 @@ inputs:
     description: One-time value for this build (the workflow's "nonce" input, set by dPanel).
     required: true
   workflow-version:
-    description: Version in the calling workflow file's "# Managed by dPanel. Version N." header.
+    description: Version in the calling workflow file's "# Managed by dPanel. Version N." header (dPanel accepts 2 and newer).
     required: false
     default: "1"
   dpanel-url:
     description: dPanel API address, https:// only.
     required: true
   github-token:
-    description: Token used to check out the commit and given to the build as DPANEL_SYSTEM_GIT_TOKEN. The job's own token (contents read) is enough.
+    description: Token that checks out the commit, uploads the build to dPanel's draft release, and is given to the build as DPANEL_SYSTEM_GIT_TOKEN. The job's own token, with contents write, is what dPanel's workflow uses.
     required: false
     default: ${{ github.token }}
 
@@ -31,22 +31,24 @@ outputs:
   status:
     description: succeeded, failed, or stopped (dPanel stopped or replaced the build; nothing was uploaded).
     value: ${{ steps.report.outputs.status }}
-  artifact-id:
-    description: ID of the uploaded GitHub Actions artifact.
-    value: ${{ steps.report.outputs.artifact-id }}
-  artifact-digest:
-    description: SHA-256 of the artifact zip, as GitHub reports it.
-    value: ${{ steps.report.outputs.artifact-digest }}
+  output-id:
+    description: ID of the release asset the build was uploaded as, in dPanel's draft release.
+    value: ${{ steps.report.outputs.output-id }}
   sha256:
-    description: SHA-256 of dpanel-build.tar.gz (the value servers check).
+    description: SHA-256 of the uploaded .tar.gz (the value servers check).
     value: ${{ steps.report.outputs.sha256 }}
   size:
-    description: Size of dpanel-build.tar.gz in bytes.
+    description: Size of the uploaded .tar.gz in bytes.
     value: ${{ steps.report.outputs.size }}
+  error-code:
+    description: A stable code when the upload failed (release_asset_upload_failed, release_asset_mismatch).
+    value: ${{ steps.prepare.outputs.error-code }}
 
 runs:
   using: composite
   steps:
+    # Claims, builds, packs and uploads the build to dPanel's draft release
+    # with the job's token. No other action is used.
     - name: Build with dPanel
       id: prepare
       shell: bash
@@ -59,18 +61,6 @@ runs:
         DPANEL_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: bash "$GITHUB_ACTION_PATH/dpanel-build.sh" prepare
 
-    # GitHub's own action, pinned to the full commit SHA of v7.0.2.
-    - name: Upload the build
-      id: upload
-      if: steps.prepare.outputs.stopped != 'true'
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: ${{ steps.prepare.outputs.artifact-name }}
-        path: ${{ steps.prepare.outputs.archive-path }}
-        retention-days: ${{ steps.prepare.outputs.retention-days }}
-        compression-level: 0
-        if-no-files-found: error
-
     - name: Report to dPanel
       id: report
       if: always()
@@ -79,7 +69,4 @@ runs:
         DPANEL_URL: ${{ inputs.dpanel-url }}
         DPANEL_BUILD_ID: ${{ inputs.build }}
         DPANEL_BUILD_COMMIT: ${{ inputs.commit }}
-        DPANEL_UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
-        DPANEL_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-        DPANEL_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
       run: bash "$GITHUB_ACTION_PATH/dpanel-build.sh" report

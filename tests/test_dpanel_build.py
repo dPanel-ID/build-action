@@ -3,8 +3,7 @@
 
 They run the real script with real Docker on Linux: claim, checkout from a
 local git repository, the build container, the steps, packing and the
-report. The upload step of the action (actions/upload-artifact) is played by
-the test: it passes the outcome and an artifact ID to "report".
+report. The upload goes to the mock's copy of GitHub's release asset upload.
 
   python3 -m unittest discover -s tests -v
 
@@ -36,6 +35,7 @@ DISTRO_VERSION = os.environ.get("DPANEL_TEST_DISTRO_VERSION", "24.04")
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
 OTHER_ARCH = "arm64" if ARCH == "amd64" else "amd64"
 SECRET = "s3cr3t-Value-42"
+ASSET_NAME = f"linux-{ARCH}-glibc-{DISTRO}-{DISTRO_VERSION}.tar.gz"
 # The claim's per-variable mask flag (contract §1.3).
 MASK_FLAG = "mask"
 APP_PATH = "/home/alice/apps/shop"
@@ -110,8 +110,10 @@ class BuildActionTest(unittest.TestCase):
             ],
             "runtimes": [],
             "mise": None,
-            "artifact": {"name": f"dpanel-build-{BUILD_ID}", "file": "dpanel-build.tar.gz",
-                         "retention_days": 1, "max_bytes": 1073741824},
+            "output": {"provider": "github_release", "container_id": "214365870",
+                       "container_name": "dpanel-build-812", "name": ASSET_NAME,
+                       "upload_url": "http://127.0.0.1:{PORT}/repos/acme/shop/releases/214365870/assets?name=" + ASSET_NAME,
+                       "content_type": "application/gzip", "max_bytes": 1073741824},
             "manifest": {"version": 1, "application_id": "145", "build_id": BUILD_ID, "commit": self.commit,
                          "target": manifest_target},
             "heartbeat_seconds": 5,
@@ -123,6 +125,8 @@ class BuildActionTest(unittest.TestCase):
     def start(self, claim, **case):
         case = {"claim": claim, "nonce": NONCE, **case}
         self.server, port = mock_dpanel.serve(case, self.record)
+        # The upload URL points at the mock's GitHub, on the port it got.
+        claim["output"]["upload_url"] = claim["output"]["upload_url"].replace("{PORT}", str(port))
         return port
 
     def env(self, port, **extra):
@@ -157,6 +161,12 @@ class BuildActionTest(unittest.TestCase):
             entries = [json.loads(line) for line in handle]
         api = [e for e in entries if e["kind"] == "api"]
         return [e for e in api if path_suffix is None or e["path"].endswith(path_suffix)]
+
+    def entries(self, kind):
+        if not os.path.exists(self.record):
+            return []
+        with open(self.record) as handle:
+            return [e for e in map(json.loads, handle) if e["kind"] == kind]
 
     def outputs(self):
         values = {}
@@ -220,17 +230,28 @@ class BuildActionTest(unittest.TestCase):
             self.assertEqual((member.uid, member.gid), (0, 0))
             self.assertTrue(tar.getmember("./app/dist/link.txt").issym())
 
-        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "success",
-                                              "DPANEL_ARTIFACT_ID": "15596759168",
-                                              "DPANEL_ARTIFACT_DIGEST": "0c" * 32})
-        self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
-        result = self.requests("/result")[0]["body"]
+        # One upload, of exactly this archive, to dPanel's draft release, with
+        # the job's token; nothing else on GitHub was touched.
         with open(archive, "rb") as handle:
             data = handle.read()
+        uploads = self.entries("upload")
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(uploads[0]["path"], "/repos/acme/shop/releases/214365870/assets")
+        self.assertEqual(uploads[0]["name"], ASSET_NAME)
+        self.assertEqual(uploads[0]["auth"], "Bearer ghs_testtoken0123456789")
+        self.assertEqual(uploads[0]["content_type"], "application/gzip")
+        self.assertEqual((uploads[0]["sha256"], uploads[0]["size"], uploads[0]["content_length"]),
+                         (hashlib.sha256(data).hexdigest(), len(data), len(data)))
+        self.assertEqual(self.entries("github_other"), [])
+        self.assertEqual(self.outputs()["output-id"], "98765432")
+
+        reported = self.run_script("report", env)
+        self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
+        result = self.requests("/result")[0]["body"]
         self.assertEqual(result, {
             "status": "succeeded", "commit": self.commit,
             "archive": {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)},
-            "artifact": {"id": 15596759168, "name": f"dpanel-build-{BUILD_ID}", "digest": "sha256:" + "0c" * 32},
+            "output": {"id": 98765432},
         })
         self.assertEqual(self.outputs()["status"], "succeeded")
 
@@ -296,7 +317,7 @@ class BuildActionTest(unittest.TestCase):
         prepared = self.run_script("prepare", env)
         self.assertNotEqual(prepared.returncode, 0)
         self.assertIn('Build step "Compile" failed (exit code 3)', prepared.stdout)
-        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        reported = self.run_script("report", {**env})
         self.assertNotEqual(reported.returncode, 0)
         result = self.requests("/result")[0]["body"]
         self.assertEqual(result["status"], "failed")
@@ -314,7 +335,7 @@ class BuildActionTest(unittest.TestCase):
         port = self.start(self.claim([{"name": "Fail", "commands": ["echo boom; exit 1"]}], report_log_tail=False))
         env = self.env(port)
         self.run_script("prepare", env)
-        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        self.run_script("report", {**env})
         failure = self.requests("/result")[0]["body"]["failure"]
         self.assertNotIn("log_tail", failure)
 
@@ -338,9 +359,10 @@ class BuildActionTest(unittest.TestCase):
         prepared = self.run_script("prepare", env)
         self.assertNotEqual(prepared.returncode, 0)
         self.assertIn(f"but the build targets {OTHER_ARCH}", prepared.stdout)
-        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        self.run_script("report", {**env})
         failure = self.requests("/result")[0]["body"]["failure"]
-        self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "setup"))
+        self.assertEqual((failure["step_index"], failure["step_name"], failure["code"]), (-1, "setup", "setup_failed"))
+        self.assertIn(f"but the build targets {OTHER_ARCH}", failure["message"])
 
     def test_stopped_build_ends_cleanly_without_upload(self):
         # 409 build_not_active (cancelled, timed out, superseded): stop at
@@ -352,7 +374,7 @@ class BuildActionTest(unittest.TestCase):
         self.assertIn("::notice::dPanel stopped this build", prepared.stdout)
         self.assertEqual(self.outputs().get("stopped"), "true")
         self.assertNotIn("archive-path", self.outputs())
-        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        reported = self.run_script("report", {**env})
         self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
         self.assertEqual(self.requests("/result"), [])
 
@@ -360,7 +382,7 @@ class BuildActionTest(unittest.TestCase):
         port = self.start(self.claim([]), result_error={"code": 409, "reason": "build_not_active"})
         env = self.env(port)
         self.assertEqual(self.run_script("prepare", env).returncode, 0)
-        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "success", "DPANEL_ARTIFACT_ID": "7"})
+        reported = self.run_script("report", env)
         self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
         self.assertIn("::notice::dPanel stopped this build before its result", reported.stdout)
         self.assertEqual(self.outputs().get("status"), "stopped")
@@ -378,7 +400,8 @@ class BuildActionTest(unittest.TestCase):
     def test_runtime_without_mise_gets_its_os_packages(self):
         claim = self.claim([{"name": "Build", "commands": ["file --version > file-version.txt"]}],
                            runtimes=[{"name": "docker", "tool": "", "version": "27.5.1", "plugin": None,
-                                      "os_packages": {"manager": "apt", "packages": ["file"]}, "settings": {}}],
+                                      "os_packages": {"manager": "apt", "packages": ["file"]}, "settings": {},
+                                      "path": "", "install_path": ""}],
                            mise=None)
         port = self.start(claim)
         prepared, archive = self.prepare_and_keep_archive(self.env(port))
@@ -389,8 +412,11 @@ class BuildActionTest(unittest.TestCase):
 
     def test_runtime_refusals_before_any_build(self):
         node = {"name": "nodejs", "tool": "node", "version": "22.23.4", "plugin": None,
-                "os_packages": {"manager": "apt", "packages": []}, "settings": {}}
-        mise = {"version": "2026.11.6", "sha256": {"amd64": "a" * 64, "arm64": "b" * 64}, "env": {"MISE_YES": "1"}}
+                "os_packages": {"manager": "apt", "packages": []}, "settings": {},
+                "path": "/opt/dpanel/runtimes/nodejs/22.23.4",
+                "install_path": "/usr/local/share/mise/installs/node/22.23.4"}
+        mise = {"version": "2026.11.6", "sha256": {"amd64": "a" * 64, "arm64": "b" * 64}, "env": {"MISE_YES": "1"},
+                "installs_dir": "/usr/local/share/mise/installs", "runtime_root": "/opt/dpanel/runtimes"}
         cases = [
             ({**node, "settings": {"global_packages": ["pnpm"], "prefix": "/opt/x"}}, mise,
              "runtime settings this action does not know (nodejs.prefix)"),
@@ -398,6 +424,9 @@ class BuildActionTest(unittest.TestCase):
             ({**node, "os_packages": {"manager": "dnf", "packages": ["gcc"]}}, mise, "A runtime in dPanel's build is not valid"),
             ({**node, "plugin": {"url": "http://example.com/p", "ref": "main"}}, mise, "A runtime in dPanel's build is not valid"),
             ({**node, "settings": {"components": "rustfmt"}}, mise, "A runtime setting in dPanel's build is not valid"),
+            ({**node, "path": "/home/alice/node"}, mise, "no valid runtime paths"),
+            ({**node, "install_path": "/opt/dpanel/runtimes/../../etc"}, mise, "no valid runtime paths"),
+            ({**node, "path": ""}, mise, "no valid runtime paths"),
         ]
         for runtime, mise_value, message in cases:
             with self.subTest(message=message):
@@ -410,24 +439,102 @@ class BuildActionTest(unittest.TestCase):
                 self.assertIn(message, prepared.stdout)
                 self.assertNotIn("checked out", prepared.stdout)
 
+    def test_links_into_a_declared_runtime_are_kept(self):
+        # Runtime path rule: a link leaving the application folder is kept
+        # only when it points into a declared runtime's path or install_path
+        # and the target exists there (a virtualenv's interpreter, say).
+        runtime = {"name": "docs", "tool": "", "version": "1", "plugin": None,
+                   "os_packages": {"manager": "apt", "packages": ["file"]}, "settings": {},
+                   "path": "/usr/share/doc/file", "install_path": ""}
+        build = [{"name": "Links", "commands": [
+            "ln -s /usr/share/doc/file/copyright absolute-into-runtime",
+            "ln -s ../../../../../usr/share/doc/file/copyright relative-into-runtime"]}]
+        port = self.start(self.claim(build, runtimes=[runtime], mise=None))
+        prepared, archive = self.prepare_and_keep_archive(self.env(port))
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        with tarfile.open(archive) as tar:
+            self.assertEqual(tar.getmember("./app/absolute-into-runtime").linkname, "/usr/share/doc/file/copyright")
+            self.assertTrue(tar.getmember("./app/relative-into-runtime").issym())
+        # Anywhere else, or a target that does not exist, is refused.
+        for command, shown in [("ln -s /usr/share/doc/git/copyright other", "to /usr/share/doc/git/copyright"),
+                               ("ln -s /usr/share/doc/file/missing gone", "to /usr/share/doc/file/missing"),
+                               ("ln -s /usr/share/doc/filex/copyright prefix", "to /usr/share/doc/filex/copyright")]:
+            with self.subTest(command=command):
+                self.server.shutdown()
+                self.server.server_close()
+                port = self.start(self.claim([{"name": "Links", "commands": [command]}], runtimes=[runtime], mise=None))
+                prepared = self.run_script("prepare", self.env(port))
+                self.assertNotEqual(prepared.returncode, 0)
+                self.assertIn("points outside the application folder (" + shown, prepared.stdout)
+
     def test_link_leaving_the_application_is_refused(self):
         port = self.start(self.claim([{"name": "Build", "commands": ["ln -s /etc/passwd leak"]}]))
         env = self.env(port)
         prepared = self.run_script("prepare", env)
         self.assertNotEqual(prepared.returncode, 0)
         self.assertIn("points outside the application folder", prepared.stdout)
-        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        self.run_script("report", {**env})
         failure = self.requests("/result")[0]["body"]["failure"]
-        self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "pack"))
+        self.assertEqual((failure["step_index"], failure["step_name"], failure["code"]), (-1, "pack", "pack_failed"))
+        self.assertIn("points outside the application folder", failure["message"])
 
-    def test_upload_failure_is_reported(self):
-        port = self.start(self.claim([]))
+    def test_upload_failure_is_reported_with_its_code(self):
+        # 422: an asset of that name exists (another run uploaded it).
+        port = self.start(self.claim([]), upload_code=422)
         env = self.env(port)
-        self.assertEqual(self.run_script("prepare", env).returncode, 0)
-        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "failure"})
+        prepared = self.run_script("prepare", env)
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertIn("release_asset_upload_failed", prepared.stdout)
+        self.assertIn("HTTP 422", prepared.stdout)
+        self.assertEqual(self.outputs().get("error-code"), "release_asset_upload_failed")
+        reported = self.run_script("report", env)
         self.assertNotEqual(reported.returncode, 0)
         failure = self.requests("/result")[0]["body"]["failure"]
         self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "upload"))
+        self.assertEqual(failure["code"], "release_asset_upload_failed")
+        self.assertIn("HTTP 422", failure["message"])
+        self.assertLessEqual(len(failure["message"]), 300)
+        self.assertEqual(len(self.entries("upload")), 1)
+
+    def test_upload_retries_and_checks_what_github_stored(self):
+        port = self.start(self.claim([]), upload_first=[503, 503])
+        prepared = self.run_script("prepare", self.env(port, DPANEL_RETRY_SECONDS="60"))
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assertEqual(len(self.entries("upload")), 3)
+        # GitHub stored another digest than the archive's: refused.
+        self.server.shutdown()
+        self.server.server_close()
+        os.remove(self.record)
+        port = self.start(self.claim([]), upload_digest="wrong")
+        prepared = self.run_script("prepare", self.env(port))
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertIn("release_asset_mismatch", prepared.stdout)
+
+    def test_output_anywhere_else_is_refused_before_building(self):
+        url = "http://127.0.0.1:{PORT}/repos/%s/releases/%s/assets?name=%s"
+        cases = [
+            ({"upload_url": url % ("other/repo", "214365870", ASSET_NAME)}, "is not the draft release"),
+            ({"upload_url": url % ("acme/shop", "111", ASSET_NAME)}, "is not the draft release"),
+            ({"upload_url": url % ("acme/shop", "214365870", "other.tar.gz")}, "is not the draft release"),
+            ({"upload_url": "https://uploads.example.com/repos/acme/shop/releases/214365870/assets?name=" + ASSET_NAME},
+             "is not the draft release"),
+            ({"provider": "s3"}, "output provider"),
+            ({"container_name": "v1.2.3"}, "output (draft release"),
+        ]
+        for change, message in cases:
+            with self.subTest(change=change):
+                if self.server:
+                    self.server.shutdown()
+                    self.server.server_close()
+                claim = self.claim([{"name": "Build", "commands": ["true"]}])
+                claim["output"].update(change)
+                port = self.start(claim)
+                prepared = self.run_script("prepare", self.env(port))
+                self.assertNotEqual(prepared.returncode, 0)
+                self.assertIn(message, prepared.stdout)
+                self.assertNotIn("checked out", prepared.stdout)
+        self.assertEqual(self.entries("upload"), [])
+        self.assertEqual(self.entries("github_other"), [])
 
     def test_inputs_are_checked_before_any_call(self):
         port = self.start(self.claim([]))

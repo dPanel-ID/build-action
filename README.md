@@ -25,7 +25,7 @@ The file looks like this (`templates/dpanel-build.pinned.yml`):
 
 ```yaml
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
           build: ${{ inputs.build }}
           commit: ${{ inputs.commit }}
           nonce: ${{ inputs.nonce }}
-          workflow-version: "1"
+          workflow-version: "2"
           dpanel-url: https://pawon.devetek.app
 ```
 
@@ -62,8 +62,7 @@ requests never start it.
    or with an unexpected one, is masked. Values shorter than 4 characters
    (such as `0` or `yes`) are not masked, because GitHub would then blank out
    those strings everywhere in the log; keep real secrets longer than that.
-3. **Check out** the exact commit with plain `git` and the job's own token
-   (`contents: read`).
+3. **Check out** the exact commit with plain `git` and the job's own token.
 4. **Build** inside a container of the target distribution (for example
    `ubuntu:24.04`), with your checkout at the same absolute path and as a
    user of the same name as on your server. Runtimes your definition declares
@@ -74,7 +73,11 @@ requests never start it.
    [Runtime settings](#runtime-settings)). A setting the action does not
    know fails the build rather than build something your server would not
    run. A runtime that is not installed with mise (such as `docker`) is left
-   to the image or your build. The build variables reach each
+   to the image or your build. Every runtime is installed at **exactly your
+   server's absolute paths** (the paths dPanel sends: mise's installs folder
+   and `/opt/dpanel/runtimes/<name>/<version>`), so output that links into a
+   runtime, such as a Python virtualenv's interpreter, points at the same
+   place on your server. The build variables reach each
    command from a 0600 file, never from a command line. Each step runs with
    `sh`, in order; the first failing command stops the build. Nothing is added,
    dropped or reordered.
@@ -87,11 +90,19 @@ requests never start it.
 6. **Pack** the whole working tree, without `.git` and without the variables
    file, into one `dpanel-build.tar.gz`, with dPanel's manifest
    `.dpanel-build.json` at its root (see [The archive](#the-archive)).
-7. **Upload** it with GitHub's own `actions/upload-artifact`, pinned to a
-   full commit SHA, with a short retention (1 to 3 days, set by dPanel) and
-   no compression.
-8. **Report** to dPanel: the archive's SHA-256 and size and the artifact's ID
-   and digest; or, on failure, the failed step, its exit code and (unless
+7. **Upload** it as one asset of the **draft release** dPanel made for this
+   deploy (`dpanel-build-<artifact ID>`), named by the target
+   (`linux-amd64-glibc-ubuntu-24.04.tar.gz`): one `POST` to the upload
+   address dPanel gives, with the job's own token. The action checks first
+   that the address is exactly that release and asset in your repository,
+   and it never creates, edits or deletes a release or any other asset;
+   dPanel does that. Network errors, `5xx` and `429` are retried; any other
+   answer fails the build with the code `release_asset_upload_failed` and
+   GitHub's status (`422`: another run already uploaded that asset). The
+   action then checks that GitHub stored exactly this file (size and
+   SHA-256), or fails with `release_asset_mismatch`.
+8. **Report** to dPanel: the archive's SHA-256 and size and the asset's ID;
+   or, on failure, the failed step, its exit code and (unless
    dPanel turned it off) its last 50 lines, at most 8 KiB, with every masked
    value replaced by `***`.
 
@@ -100,8 +111,8 @@ on an `arm64` runner (`ubuntu-24.04-arm`), in an `arm64` container. The action
 refuses to build for another architecture than the runner's, unless dPanel's
 answer says your definition opted in to cross-compiling.
 
-Your server then downloads the artifact, checks its size and SHA-256 against
-the values dPanel recorded, checks the manifest and every program's CPU
+Your server then downloads the asset, checks its size and SHA-256 against
+the values dPanel recorded from GitHub, checks the manifest and every program's CPU
 architecture and libraries, and unpacks it. If anything does not match, it
 builds on the server or stops the deploy, as you chose in Settings.
 
@@ -112,17 +123,23 @@ builds on the server or stops the deploy, as you chose in Settings.
 | `build` | yes | dPanel build ID (`rb_` + 20 characters), from the workflow input |
 | `commit` | yes | full 40-character commit SHA to build, from the workflow input |
 | `nonce` | yes | one-time value (64 hex characters), from the workflow input |
-| `workflow-version` | no, `1` | version in the workflow file's `# Managed by dPanel. Version N.` header |
+| `workflow-version` | no, `1` | version in the workflow file's `# Managed by dPanel. Version N.` header; dPanel accepts `2` and newer |
 | `dpanel-url` | yes | dPanel API address, `https://` only |
-| `github-token` | no, `github.token` | token for the checkout, also given to the build as `DPANEL_SYSTEM_GIT_TOKEN`; the job's own read-only token is enough |
+| `github-token` | no, `github.token` | the job's own token: checks out the commit, uploads the build to dPanel's draft release (needs `contents: write`), and is given to the build as `DPANEL_SYSTEM_GIT_TOKEN` |
 
 | Output | Meaning |
 | --- | --- |
 | `status` | `succeeded`, `failed`, or `stopped` (dPanel stopped or replaced the build) |
-| `artifact-id` | ID of the uploaded GitHub Actions artifact |
-| `artifact-digest` | SHA-256 of the artifact zip, as GitHub reports it |
-| `sha256` | SHA-256 of `dpanel-build.tar.gz`, the value servers check |
-| `size` | size of `dpanel-build.tar.gz` in bytes |
+| `output-id` | ID of the release asset the build was uploaded as |
+| `sha256` | SHA-256 of the uploaded `.tar.gz`, the value servers check |
+| `size` | size of the uploaded `.tar.gz` in bytes |
+| `error-code` | when the upload failed: `release_asset_upload_failed` or `release_asset_mismatch` |
+
+A failure outside your build steps is reported to dPanel with a code
+(`checkout_failed`, `setup_failed`, `pack_failed`,
+`release_asset_upload_failed`, `release_asset_mismatch`) and a short masked
+message; dPanel then builds on the server or stops the deploy, as you chose.
+A failed build step never falls back: it would fail on the server too.
 
 ## Runtime settings
 
@@ -140,15 +157,19 @@ meaning, and refuses any other:
 
 ## The archive
 
-`dpanel-build.tar.gz`, uploaded as the only file of the artifact
-`dpanel-build-<build ID>` (GitHub serves it as a zip around that one file):
+One `.tar.gz` per target, uploaded as the asset named by the target key
+(`linux-amd64-glibc-ubuntu-24.04.tar.gz`) of dPanel's draft release
+`dpanel-build-<artifact ID>`. GitHub stores it as it is (no zip around it)
+and records its SHA-256, which servers verify:
 
 - a gzip tar of the whole working tree after the build, paths relative to the
   application folder (`./...`), no `.git`, no owners (`0:0`), hard links
   stored as files, normal file modes;
-- no device, pipe or socket files and no symbolic link pointing outside the
-  application folder (the action refuses these before packing, as the server
-  would);
+- no device, pipe or socket files, and no symbolic link pointing outside the
+  application folder, except into a runtime your definition declares (its
+  `path` or `install_path`) where the target exists, such as a virtualenv's
+  `python3 -> /opt/dpanel/runtimes/python/3.12.16/bin/python3`. The action
+  refuses any other link before packing, as the server would;
 - `.dpanel-build.json` at its root: dPanel's manifest, written verbatim:
 
 ```json
@@ -176,18 +197,37 @@ The workflow asks for two permissions and nothing else:
 
 | Permission | Why |
 | --- | --- |
-| `contents: read` | check out the commit to build |
+| `contents: write` | check out the commit, and upload the build to the draft release dPanel made (GitHub allows release uploads only with `contents: write`) |
 | `id-token: write` | get the OIDC token that proves the run to dPanel |
 
-Uploading an artifact needs no extra permission. The action never writes to
-your repository, never creates tags or releases and never reads other
-repositories.
+**What `contents: write` allows.** For as long as the job runs, the job's
+token could also push commits and tags and change releases in this
+repository. The action uses it for exactly two things: the checkout and
+one `POST` to the upload address of dPanel's draft release, which it checks
+names that release and that asset in this repository before sending
+anything. It never pushes, never creates, edits or deletes a release, tag
+or other asset, and never calls another repository. The token expires when
+the job ends.
+
+What keeps the permission in check, and what a strict organisation can add:
+
+- The workflow runs only when dPanel dispatches it (`workflow_dispatch`):
+  never on push or pull requests, so forks never get the token.
+- The action is pinned to a full commit SHA, or is your own reviewed copy
+  (`fork`), or is the script inside your own workflow file (`inline`): the
+  code holding the token is exactly the code you reviewed.
+- The build steps are your repository's own definition: anyone who can edit
+  them can already push to the repository.
+- A GitHub environment with protection rules (required reviewers, allowed
+  branches) can gate every run: set "Run in GitHub environment" in dPanel.
+- Branch protection and rulesets on your branches and tags still apply to
+  the job's token (it cannot push past them), and draft releases create no
+  tag and notify no watcher.
 
 ### What runs
 
-- `action.yml`: a composite action of three steps: `dpanel-build.sh prepare`,
-  `actions/upload-artifact` (GitHub's own, pinned to
-  `cf430e030ddbb5b0abf93d22962f4752f3646cd9`, v7.0.2), `dpanel-build.sh report`.
+- `action.yml`: a composite action of two steps, `dpanel-build.sh prepare`
+  and `dpanel-build.sh report`. It uses no other action.
 - `dpanel-build.sh`: one bash script, about 950 lines, using only `bash`,
   `curl`, `jq`, `git`, `tar`, `gzip`, `sha256sum` and `docker`. No npm
   package, no download of other code except:
@@ -210,8 +250,8 @@ repositories.
 | Runner `uname -s` / `uname -m`, action version | dPanel API | claim |
 | Step names, step status, phase | dPanel API | while building |
 | Last 50 lines (8 KiB) of a failed step, masked | dPanel API | on failure, unless dPanel's answer turns it off |
-| Archive SHA-256 and size, artifact ID, name and digest | dPanel API | at the end |
-| The built output | your own GitHub Actions artifact storage | upload |
+| Archive SHA-256 and size, release asset ID | dPanel API | at the end |
+| The built output | a draft release in your own repository (only people with write access see drafts) | upload |
 
 Build variables travel only from dPanel to the run. They are never sent back
 to dPanel, never printed and never packed. **A value you transform** (base64,
@@ -231,12 +271,10 @@ especially in public repositories, whose run logs everyone can read.
   (`your-org/dpanel-build-action@<sha>`). In dPanel: Settings → organisation
   options → "Use our copy of the action". A mirror needs nothing from
   dPanel-ID at run time. The Apache License 2.0 allows forks and mirrors.
-- **Inline** (`templates/dpanel-build.inline.yml`): no third-party action at
-  all. The workflow file contains `dpanel-build.sh` verbatim, so the whole
-  script is reviewed in your own repository; the only action used is
-  GitHub's own `actions/upload-artifact`, pinned to a full SHA. It is
-  generated from the same script (`scripts/render-inline.sh`), and the
-  self-test fails when the two differ.
+- **Inline** (`templates/dpanel-build.inline.yml`): no action at all. The
+  workflow file contains `dpanel-build.sh` verbatim, so the whole script is
+  reviewed in your own repository. It is generated from the same script
+  (`scripts/render-inline.sh`), and the self-test fails when the two differ.
 
 To find the full SHA of a release: `git ls-remote
 https://github.com/dPanel-ID/build-action refs/tags/<tag>` (or the commit you
@@ -259,20 +297,28 @@ scripts/render-inline.sh                   # after every change to dpanel-build.
 ```
 
 - `tests/mock_dpanel.py`: a mock of dPanel's runner API (claim, events,
-  result) that checks the request shapes of the API contract.
+  result) that checks the request shapes of the API contract, and of
+  GitHub's release asset upload (any other GitHub call is recorded and
+  refused, so the tests prove nothing else is touched).
 - `tests/test_dpanel_build.py`: the script against the mock, with real Docker:
   success, every value masked before any step, failed step with a masked log
   tail, log tail turned off, refused claim, claim retried after 503 and 429,
   wrong architecture, a stopped or superseded build ending cleanly, a runtime
   without mise and its OS packages, runtime refusals (unknown setting, no mise,
-  other package manager, plain-HTTP plugin), a link leaving the folder, failed
-  upload, bad inputs.
+  other package manager, plain-HTTP plugin, runtime paths elsewhere than the
+  server's), links into a declared runtime kept (absolute and relative) and
+  every other link refused, failure codes and messages, the
+  upload (one request with the job token, retried on 503, refused with
+  `release_asset_upload_failed` on 422, `release_asset_mismatch` when GitHub
+  stored something else), an upload address for any other repository,
+  release, asset, host or provider refused before building, bad inputs.
 - `.github/workflows/self-test.yml`: on pull requests, the unit tests, then
   the real action (`uses: ./`) on `ubuntu-24.04` and `ubuntu-24.04-arm`
-  building four example definitions (`tests/examples`: an interpreted app,
-  a static binary, a JAR, and one exercising every runtime field; test cases
-  only), each checked from the
-  downloaded artifact the way a server checks it.
+  building five example definitions (`tests/examples`: an interpreted app,
+  a static binary, a JAR, one exercising every runtime field, and a Python
+  virtualenv whose interpreter links into the runtime; test cases only). Each job creates its own draft release with the job token, lets the
+  action upload to it, checks the asset (uploader, state, SHA-256, size) and
+  the downloaded `.tar.gz` the way a server would, and deletes that release.
 
 ## License
 
