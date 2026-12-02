@@ -35,6 +35,8 @@ readonly OIDC_AUDIENCE="dpanel-build"
 readonly MANIFEST_NAME=".dpanel-build.json"
 readonly LOG_TAIL_LINES=50
 readonly LOG_TAIL_MAX_BYTES=8192
+# Build variable values shorter than this are not masked (see mask_secrets).
+readonly MASK_MIN_LENGTH=4
 readonly DEFAULT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # The action's own folder inside the build container (build variables file,
 # command file). It is never inside the application folder, so it is never
@@ -369,15 +371,19 @@ validate_spec() {
 
 # Masks every build variable value (each line of it) before anything runs,
 # as the contract asks, except dPanel's own public target facts
-# (DPANEL_TARGET_*, DPANEL_BUILD_*: masking "linux" or "amd64" would blank
-# out the log). Keeps the masked values for the failed-step log tail.
+# (DPANEL_TARGET_*, DPANEL_BUILD_*) and values shorter than
+# MASK_MIN_LENGTH characters: masking "linux", "amd64" or "0" would blank
+# out those strings everywhere in the job's log, and a value that short
+# protects nothing. Keeps the masked values for the failed-step log tail.
 mask_secrets() {
   local filter='.variables[] | select(.key | test("^DPANEL_(TARGET|BUILD)_") | not) | .value'
-  jq -r "$filter"' | split("\n")[] | sub("\r$"; "") | select(length > 0)' "$STATE/spec.json" |
+  jq -r --argjson min "$MASK_MIN_LENGTH" "$filter"' | split("\n")[] | sub("\r$"; "") | select(length >= $min)' \
+    "$STATE/spec.json" |
     while IFS= read -r line; do
       printf '::add-mask::%s\n' "$(escape_data "$line")"
     done
-  jq "[$filter | select(length > 0)] + [env.DPANEL_GITHUB_TOKEN // \"\" | select(length > 0)] | sort_by(-length)" \
+  jq --argjson min "$MASK_MIN_LENGTH" \
+    "[$filter | select(length >= \$min)] + [env.DPANEL_GITHUB_TOKEN // \"\" | select(length > 0)] | sort_by(-length)" \
     "$STATE/spec.json" >"$STATE/private/secrets.json"
   if [[ -n "${DPANEL_GITHUB_TOKEN:-}" ]]; then
     printf '::add-mask::%s\n' "$(escape_data "$DPANEL_GITHUB_TOKEN")"

@@ -95,6 +95,7 @@ class BuildActionTest(unittest.TestCase):
             "variables": [
                 {"key": "GREETING", "value": "hello"},
                 {"key": "API_KEY", "value": SECRET},
+                {"key": "CGO_ENABLED", "value": "0"},
                 {"key": "DPANEL_TARGET_ARCH", "value": target["arch"]},
                 {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions"},
             ],
@@ -191,6 +192,7 @@ class BuildActionTest(unittest.TestCase):
         self.assertIn("::add-mask::hello", prepared.stdout)
         self.assertNotIn(f"::add-mask::{ARCH}\n", prepared.stdout)
         self.assertNotIn("::add-mask::github_actions", prepared.stdout)
+        self.assertNotIn("::add-mask::0\n", prepared.stdout)
 
         claim = self.requests("/claim")[0]
         self.assertTrue(claim["auth_ok"])
