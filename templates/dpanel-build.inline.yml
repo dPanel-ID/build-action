@@ -221,6 +221,9 @@ jobs:
             headers=$(mktemp "$STATE/tmp/api-headers.XXXXXX")
             while :; do
               if token=$(oidc_token); then
+                # Never printed, but masked like every token the action holds
+                # (stdout here carries the HTTP status, so stderr).
+                printf '::add-mask::%s\n' "$(escape_data "$token")" >&2
                 hdr=$(mktemp "$STATE/tmp/api-hdr.XXXXXX")
                 printf 'Authorization: Bearer %s\nContent-Type: application/json\nAccept: application/json\nUser-Agent: dpanel-build-action/%s\n' \
                   "$token" "$DPANEL_BUILD_ACTION_VERSION" >"$hdr"
@@ -290,7 +293,7 @@ jobs:
           # {build_id, application_id, commit, strategy, image,
           #  target: {os, arch, arch_uname, libc, libc_version, distro, distro_version, key},
           #  path, user, home, workdir, steps: [{name, commands: [...]}],
-          #  variables: [{key, value}],
+          #  variables: [{key, value, mask}],
           #  runtimes: [{name, version, tool, plugin: null|{url, ref}, os_packages: {manager, packages}, settings}],
           #  mise: null|{version, sha256: {amd64, arm64}, env},
           #  artifact: {name, file, retention_days, max_bytes}, manifest,
@@ -317,7 +320,10 @@ jobs:
                   home: ($a.home | str),
                   workdir: ($a.workdir | str),
                   steps: [($a.steps // [])[] | {name: (.name | str), commands: ((.commands // .cmd // .command) | cmds)}],
-                  variables: [($a.variables // [])[] | {key: (.key | str), value: (.value | str)}],
+                  # mask: false only when dPanel says exactly false; a missing or
+                  # unexpected flag masks the value (fail safe).
+                  variables: [($a.variables // [])[] | {key: (.key | str), value: (.value | str),
+                                                        mask: (.mask != false)}],
                   runtimes: [($a.runtimes // [])[] | {
                     name: (.name | str), version: (.version | str), tool: (if has("tool") then (.tool | str) else (.name | str) end),
                     plugin: (if (.plugin | type) == "object" then {url: (.plugin.url | str), ref: (.plugin.ref | str)} else null end),
@@ -473,14 +479,17 @@ jobs:
             fi
           }
 
-          # Registers every build variable value dPanel returned at claim with
-          # ::add-mask:: (each line of a multi-line value) before anything runs,
-          # including dPanel's own DPANEL_TARGET_* and DPANEL_BUILD_* values. Values
-          # shorter than MASK_MIN_LENGTH characters are left out: masking "0" or "yes"
-          # would blank out those strings everywhere in the job's log, and a value that
-          # short protects nothing. Keeps the masked values for the failed-step log tail.
+          # Registers with ::add-mask:: (each line of a multi-line value), before
+          # anything runs, every build variable dPanel marks "mask": true or does not
+          # mark at all; only the ones it marks false (its public platform facts,
+          # DPANEL_TARGET_* and DPANEL_BUILD_*) stay readable (contract §1.3). The
+          # tokens the action holds are masked too (DPANEL_SYSTEM_GIT_TOKEN here, each
+          # OIDC token in api_post). Values shorter than
+          # MASK_MIN_LENGTH characters are left out: masking "0" or "yes" would blank
+          # out those strings everywhere in the job's log, and a value that short
+          # protects nothing. Keeps the masked values for the failed-step log tail.
           mask_secrets() {
-            local filter='.variables[].value'
+            local filter='.variables[] | select(.mask) | .value'
             jq -r --argjson min "$MASK_MIN_LENGTH" "$filter"' | split("\n")[] | sub("\r$"; "") | select(length >= $min)' \
               "$STATE/spec.json" |
               while IFS= read -r line; do

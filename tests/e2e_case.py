@@ -77,7 +77,10 @@ def main(case, commit, out):
     target = {"os": "linux", "arch": ARCH, "arch_uname": platform.machine(), "libc": "glibc",
               "libc_version": "unknown", "distro": spec["distro"], "distro_version": spec["distro_version"],
               "key": f"linux/{ARCH}/glibc/{spec['distro']}-{spec['distro_version']}"}
-    variables = [{"key": "GREETING", "value": "hello from the self-test"}] + spec.get("variables", []) + [
+    # The application's own variables are masked; dPanel's public platform
+    # facts are not (contract §1.3, "mask").
+    own = [{"key": "GREETING", "value": "hello from the self-test"}] + spec.get("variables", [])
+    facts = [
         {"key": "DPANEL_TARGET_OS", "value": "linux"},
         {"key": "DPANEL_TARGET_ARCH", "value": ARCH},
         {"key": "DPANEL_TARGET_ARCH_UNAME", "value": platform.machine()},
@@ -88,6 +91,7 @@ def main(case, commit, out):
         {"key": "DPANEL_BUILD_HOST_ARCH", "value": ARCH},
         {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions"},
     ]
+    variables = [{**v, "mask": True} for v in own] + [{**v, "mask": False} for v in facts]
     claim = {
         "build_id": BUILD_ID, "application_id": "9001", "commit": commit, "ref": "refs/heads/main",
         "target": target, "strategy": "native", "image": spec["image"],

@@ -54,10 +54,12 @@ requests never start it.
    build variables, the runtimes your definition declares and the target
    (operating system, architecture, C library, distribution) of the server the
    build is for.
-2. **Mask.** Every build variable value is masked in the run log
-   (`::add-mask::`, each line of a multi-line value) before anything runs,
-   including dPanel's own `DPANEL_TARGET_*` values (so words such as `linux`
-   or `amd64` show as `***` in the log). Values shorter than 4 characters
+2. **Mask.** Your build variables and any token are masked in the run log
+   (`::add-mask::`, each line of a multi-line value) before anything runs.
+   dPanel marks each variable: only the ones it marks as public stay
+   readable, which are its own platform facts (`DPANEL_TARGET_*`,
+   `DPANEL_BUILD_*`, such as `linux` or `amd64`). A variable without a mark,
+   or with an unexpected one, is masked. Values shorter than 4 characters
    (such as `0` or `yes`) are not masked, because GitHub would then blank out
    those strings everywhere in the log; keep real secrets longer than that.
 3. **Check out** the exact commit with plain `git` and the job's own token
@@ -228,7 +230,7 @@ especially in public repositories, whose run logs everyone can read.
   organisation, review it, and point the workflow at your copy by full SHA
   (`your-org/dpanel-build-action@<sha>`). In dPanel: Settings → organisation
   options → "Use our copy of the action". A mirror needs nothing from
-  dPanel-ID at run time.
+  dPanel-ID at run time. The Apache License 2.0 allows forks and mirrors.
 - **Inline** (`templates/dpanel-build.inline.yml`): no third-party action at
   all. The workflow file contains `dpanel-build.sh` verbatim, so the whole
   script is reviewed in your own repository; the only action used is
@@ -271,3 +273,7 @@ scripts/render-inline.sh                   # after every change to dpanel-build.
   a static binary, a JAR, and one exercising every runtime field; test cases
   only), each checked from the
   downloaded artifact the way a server checks it.
+
+## License
+
+[Apache License 2.0](LICENSE). Copyright 2026 dPanel-ID.
