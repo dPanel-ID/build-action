@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import platform
+import posixpath
 import struct
 import sys
 import tarfile
@@ -28,6 +29,7 @@ EXPECTED = {
     "static": ["./tests/examples/static/bin/hello"],
     "jvm": ["./tests/examples/jvm/build/hello.jar"],
     "runtimes": ["./tests/examples/runtimes/bin/hello-rs"],
+    "venv": ["./tests/examples/venv/.venv/bin/python", "./tests/examples/venv/.venv/pyvenv.cfg"],
 }
 
 
@@ -60,8 +62,27 @@ def main(case_file, record_file, archive_file, case, asset_file):
     assert hashlib.sha256(data).hexdigest() == result["archive"]["sha256"], "SHA-256 differs"
     assert len(data) == result["archive"]["size_bytes"], "size differs"
 
+    # Runtime path rule: a link leaving the application folder must point
+    # into a declared runtime's path or install_path (the server refuses
+    # any other).
+    app = claim["path"]
+    runtime_paths = [p for r in claim["runtimes"] for p in (r.get("path"), r.get("install_path")) if p]
+    runtime_links = 0
     elf_files = 0
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        for member in tar.getmembers():
+            if not member.issym():
+                continue
+            here = posixpath.join(app, posixpath.dirname(member.name[2:]))
+            target = posixpath.normpath(member.linkname if member.linkname.startswith("/")
+                                        else posixpath.join(here, member.linkname))
+            if target == app or target.startswith(app + "/"):
+                continue
+            assert any(target == p or target.startswith(p + "/") for p in runtime_paths), \
+                f"{member.name} links outside the application and the runtimes: {target}"
+            runtime_links += 1
+    if case == "venv":
+        assert runtime_links >= 1, "the virtualenv has no link into the Python runtime"
         names = tar.getnames()
         assert all(n == "." or (n.startswith("./") and "/../" not in n) for n in names), names
         assert not [n for n in names if n == "./.git" or n.startswith("./.git/")], "archive holds .git"
@@ -81,6 +102,7 @@ def main(case_file, record_file, archive_file, case, asset_file):
     if case in ("static", "runtimes"):
         assert elf_files >= 1, f"the {case} case built no ELF file"
     print(f"ok: {case} on {platform.machine()}: {len(names)} entries, {elf_files} ELF files, "
+          f"{runtime_links} links into runtimes, "
           f"sha256 {result['archive']['sha256']}")
 
 

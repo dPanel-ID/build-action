@@ -361,7 +361,8 @@ class BuildActionTest(unittest.TestCase):
         self.assertIn(f"but the build targets {OTHER_ARCH}", prepared.stdout)
         self.run_script("report", {**env})
         failure = self.requests("/result")[0]["body"]["failure"]
-        self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "setup"))
+        self.assertEqual((failure["step_index"], failure["step_name"], failure["code"]), (-1, "setup", "setup_failed"))
+        self.assertIn(f"but the build targets {OTHER_ARCH}", failure["message"])
 
     def test_stopped_build_ends_cleanly_without_upload(self):
         # 409 build_not_active (cancelled, timed out, superseded): stop at
@@ -399,7 +400,8 @@ class BuildActionTest(unittest.TestCase):
     def test_runtime_without_mise_gets_its_os_packages(self):
         claim = self.claim([{"name": "Build", "commands": ["file --version > file-version.txt"]}],
                            runtimes=[{"name": "docker", "tool": "", "version": "27.5.1", "plugin": None,
-                                      "os_packages": {"manager": "apt", "packages": ["file"]}, "settings": {}}],
+                                      "os_packages": {"manager": "apt", "packages": ["file"]}, "settings": {},
+                                      "path": "", "install_path": ""}],
                            mise=None)
         port = self.start(claim)
         prepared, archive = self.prepare_and_keep_archive(self.env(port))
@@ -410,8 +412,11 @@ class BuildActionTest(unittest.TestCase):
 
     def test_runtime_refusals_before_any_build(self):
         node = {"name": "nodejs", "tool": "node", "version": "22.23.4", "plugin": None,
-                "os_packages": {"manager": "apt", "packages": []}, "settings": {}}
-        mise = {"version": "2026.11.6", "sha256": {"amd64": "a" * 64, "arm64": "b" * 64}, "env": {"MISE_YES": "1"}}
+                "os_packages": {"manager": "apt", "packages": []}, "settings": {},
+                "path": "/opt/dpanel/runtimes/nodejs/22.23.4",
+                "install_path": "/usr/local/share/mise/installs/node/22.23.4"}
+        mise = {"version": "2026.11.6", "sha256": {"amd64": "a" * 64, "arm64": "b" * 64}, "env": {"MISE_YES": "1"},
+                "installs_dir": "/usr/local/share/mise/installs", "runtime_root": "/opt/dpanel/runtimes"}
         cases = [
             ({**node, "settings": {"global_packages": ["pnpm"], "prefix": "/opt/x"}}, mise,
              "runtime settings this action does not know (nodejs.prefix)"),
@@ -419,6 +424,9 @@ class BuildActionTest(unittest.TestCase):
             ({**node, "os_packages": {"manager": "dnf", "packages": ["gcc"]}}, mise, "A runtime in dPanel's build is not valid"),
             ({**node, "plugin": {"url": "http://example.com/p", "ref": "main"}}, mise, "A runtime in dPanel's build is not valid"),
             ({**node, "settings": {"components": "rustfmt"}}, mise, "A runtime setting in dPanel's build is not valid"),
+            ({**node, "path": "/home/alice/node"}, mise, "no valid runtime paths"),
+            ({**node, "install_path": "/opt/dpanel/runtimes/../../etc"}, mise, "no valid runtime paths"),
+            ({**node, "path": ""}, mise, "no valid runtime paths"),
         ]
         for runtime, mise_value, message in cases:
             with self.subTest(message=message):
@@ -431,6 +439,34 @@ class BuildActionTest(unittest.TestCase):
                 self.assertIn(message, prepared.stdout)
                 self.assertNotIn("checked out", prepared.stdout)
 
+    def test_links_into_a_declared_runtime_are_kept(self):
+        # Runtime path rule: a link leaving the application folder is kept
+        # only when it points into a declared runtime's path or install_path
+        # and the target exists there (a virtualenv's interpreter, say).
+        runtime = {"name": "docs", "tool": "", "version": "1", "plugin": None,
+                   "os_packages": {"manager": "apt", "packages": ["file"]}, "settings": {},
+                   "path": "/usr/share/doc/file", "install_path": ""}
+        build = [{"name": "Links", "commands": [
+            "ln -s /usr/share/doc/file/copyright absolute-into-runtime",
+            "ln -s ../../../../../usr/share/doc/file/copyright relative-into-runtime"]}]
+        port = self.start(self.claim(build, runtimes=[runtime], mise=None))
+        prepared, archive = self.prepare_and_keep_archive(self.env(port))
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        with tarfile.open(archive) as tar:
+            self.assertEqual(tar.getmember("./app/absolute-into-runtime").linkname, "/usr/share/doc/file/copyright")
+            self.assertTrue(tar.getmember("./app/relative-into-runtime").issym())
+        # Anywhere else, or a target that does not exist, is refused.
+        for command, shown in [("ln -s /usr/share/doc/git/copyright other", "to /usr/share/doc/git/copyright"),
+                               ("ln -s /usr/share/doc/file/missing gone", "to /usr/share/doc/file/missing"),
+                               ("ln -s /usr/share/doc/filex/copyright prefix", "to /usr/share/doc/filex/copyright")]:
+            with self.subTest(command=command):
+                self.server.shutdown()
+                self.server.server_close()
+                port = self.start(self.claim([{"name": "Links", "commands": [command]}], runtimes=[runtime], mise=None))
+                prepared = self.run_script("prepare", self.env(port))
+                self.assertNotEqual(prepared.returncode, 0)
+                self.assertIn("points outside the application folder (" + shown, prepared.stdout)
+
     def test_link_leaving_the_application_is_refused(self):
         port = self.start(self.claim([{"name": "Build", "commands": ["ln -s /etc/passwd leak"]}]))
         env = self.env(port)
@@ -439,7 +475,8 @@ class BuildActionTest(unittest.TestCase):
         self.assertIn("points outside the application folder", prepared.stdout)
         self.run_script("report", {**env})
         failure = self.requests("/result")[0]["body"]["failure"]
-        self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "pack"))
+        self.assertEqual((failure["step_index"], failure["step_name"], failure["code"]), (-1, "pack", "pack_failed"))
+        self.assertIn("points outside the application folder", failure["message"])
 
     def test_upload_failure_is_reported_with_its_code(self):
         # 422: an asset of that name exists (another run uploaded it).
@@ -454,8 +491,9 @@ class BuildActionTest(unittest.TestCase):
         self.assertNotEqual(reported.returncode, 0)
         failure = self.requests("/result")[0]["body"]["failure"]
         self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "upload"))
-        self.assertIn("release_asset_upload_failed", failure["log_tail"])
-        self.assertIn("HTTP 422", failure["log_tail"])
+        self.assertEqual(failure["code"], "release_asset_upload_failed")
+        self.assertIn("HTTP 422", failure["message"])
+        self.assertLessEqual(len(failure["message"]), 300)
         self.assertEqual(len(self.entries("upload")), 1)
 
     def test_upload_retries_and_checks_what_github_stored(self):

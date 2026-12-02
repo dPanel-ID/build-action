@@ -73,7 +73,11 @@ requests never start it.
    [Runtime settings](#runtime-settings)). A setting the action does not
    know fails the build rather than build something your server would not
    run. A runtime that is not installed with mise (such as `docker`) is left
-   to the image or your build. The build variables reach each
+   to the image or your build. Every runtime is installed at **exactly your
+   server's absolute paths** (the paths dPanel sends: mise's installs folder
+   and `/opt/dpanel/runtimes/<name>/<version>`), so output that links into a
+   runtime, such as a Python virtualenv's interpreter, points at the same
+   place on your server. The build variables reach each
    command from a 0600 file, never from a command line. Each step runs with
    `sh`, in order; the first failing command stops the build. Nothing is added,
    dropped or reordered.
@@ -131,6 +135,12 @@ builds on the server or stops the deploy, as you chose in Settings.
 | `size` | size of the uploaded `.tar.gz` in bytes |
 | `error-code` | when the upload failed: `release_asset_upload_failed` or `release_asset_mismatch` |
 
+A failure outside your build steps is reported to dPanel with a code
+(`checkout_failed`, `setup_failed`, `pack_failed`,
+`release_asset_upload_failed`, `release_asset_mismatch`) and a short masked
+message; dPanel then builds on the server or stops the deploy, as you chose.
+A failed build step never falls back: it would fail on the server too.
+
 ## Runtime settings
 
 dPanel sends each declared runtime as its server installer (iac-modules
@@ -155,9 +165,11 @@ and records its SHA-256, which servers verify:
 - a gzip tar of the whole working tree after the build, paths relative to the
   application folder (`./...`), no `.git`, no owners (`0:0`), hard links
   stored as files, normal file modes;
-- no device, pipe or socket files and no symbolic link pointing outside the
-  application folder (the action refuses these before packing, as the server
-  would);
+- no device, pipe or socket files, and no symbolic link pointing outside the
+  application folder, except into a runtime your definition declares (its
+  `path` or `install_path`) where the target exists, such as a virtualenv's
+  `python3 -> /opt/dpanel/runtimes/python/3.12.16/bin/python3`. The action
+  refuses any other link before packing, as the server would;
 - `.dpanel-build.json` at its root: dPanel's manifest, written verbatim:
 
 ```json
@@ -293,16 +305,18 @@ scripts/render-inline.sh                   # after every change to dpanel-build.
   tail, log tail turned off, refused claim, claim retried after 503 and 429,
   wrong architecture, a stopped or superseded build ending cleanly, a runtime
   without mise and its OS packages, runtime refusals (unknown setting, no mise,
-  other package manager, plain-HTTP plugin), a link leaving the folder, the
+  other package manager, plain-HTTP plugin, runtime paths elsewhere than the
+  server's), links into a declared runtime kept (absolute and relative) and
+  every other link refused, failure codes and messages, the
   upload (one request with the job token, retried on 503, refused with
   `release_asset_upload_failed` on 422, `release_asset_mismatch` when GitHub
   stored something else), an upload address for any other repository,
   release, asset, host or provider refused before building, bad inputs.
 - `.github/workflows/self-test.yml`: on pull requests, the unit tests, then
   the real action (`uses: ./`) on `ubuntu-24.04` and `ubuntu-24.04-arm`
-  building four example definitions (`tests/examples`: an interpreted app,
-  a static binary, a JAR, and one exercising every runtime field; test cases
-  only). Each job creates its own draft release with the job token, lets the
+  building five example definitions (`tests/examples`: an interpreted app,
+  a static binary, a JAR, one exercising every runtime field, and a Python
+  virtualenv whose interpreter links into the runtime; test cases only). Each job creates its own draft release with the job token, lets the
   action upload to it, checks the asset (uploader, state, SHA-256, size) and
   the downloaded `.tar.gz` the way a server would, and deletes that release.
 

@@ -24,13 +24,18 @@ MISE = {
     "sha256": {"amd64": "5fb74f80aab81e0a5ca20eb6414cc69b78ae0cab1deaeb521572ed26d8d4a6e3",
                "arm64": "85dc0c3514151f8c950745f9cafaec424dd7f13f379108fb60adb1402394a3c1"},
     "env": {"MISE_EXPERIMENTAL": "1", "MISE_YES": "1", "PHP_DPANEL_PREBUILT_ONLY": "1"},
+    "installs_dir": "/usr/local/share/mise/installs",
+    "runtime_root": "/opt/dpanel/runtimes",
 }
 
 
-def runtime(name, tool, version, plugin=None, packages=(), settings=None):
-    """One runtimes[] entry, as dPanel sends it (contract §1.3)."""
+def runtime(name, tool, version, plugin=None, packages=(), settings=None, line=None):
+    """One runtimes[] entry, as dPanel sends it (contract §1.3): at the
+    server's own paths (runtime path rule)."""
     return {"name": name, "tool": tool, "version": version, "plugin": plugin,
-            "os_packages": {"manager": "apt", "packages": list(packages)}, "settings": settings or {}}
+            "os_packages": {"manager": "apt", "packages": list(packages)}, "settings": settings or {},
+            "path": f"{MISE['runtime_root']}/{name}/{line or version}",
+            "install_path": f"{MISE['installs_dir']}/{tool}/{version}"}
 
 
 CASES = {
@@ -59,7 +64,7 @@ CASES = {
     "runtimes": {
         "image": "ubuntu:24.04", "distro": "ubuntu", "distro_version": "24.04",
         "runtimes": [
-            runtime("php", "php", "8.4.27",
+            runtime("php", "php", "8.4.27", line="8.4",
                     plugin={"url": "https://github.com/dPanel-ID/mise-php",
                             "ref": "e0c7455217b10c0d87b555e1fb0bbcb431680d08"}),
             runtime("nodejs", "node", "22.23.4", settings={"global_packages": ["pnpm"]}),
@@ -71,6 +76,14 @@ CASES = {
                                                     "cargo --version", "rustfmt --version"]},
                   {"name": "Build", "commands": ["mkdir -p bin", "rustc -O hello.rs -o bin/hello-rs",
                                                  "./bin/hello-rs"]}],
+    },
+    # A virtualenv: its interpreter is a link into the Python runtime, kept
+    # because the runtime sits at the server's paths.
+    "venv": {
+        "image": "ubuntu:24.04", "distro": "ubuntu", "distro_version": "24.04",
+        "runtimes": [runtime("python", "python", "3.12.16")],
+        "steps": [{"name": "Virtualenv", "commands": ["python3 -m venv .venv", ".venv/bin/python app.py",
+                                                      "ls -l .venv/bin/python*"]}],
     },
 }
 

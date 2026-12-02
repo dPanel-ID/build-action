@@ -221,6 +221,10 @@ def make_handler(mock):
                 failure = body.get("failure") or {}
                 ok = ok and isinstance(failure.get("step_index"), int) and isinstance(failure.get("step_name"), str) \
                     and len(failure.get("log_tail", "").encode()) <= 8192
+                if failure.get("step_index") == -1:
+                    # Outside the steps: a code and a message (contract §1.5).
+                    ok = ok and re.fullmatch(r"[a-z][a-z0-9_]*", str(failure.get("code"))) \
+                        and isinstance(failure.get("message"), str) and 0 < len(failure["message"]) <= 300
             if not ok or len(json.dumps(body)) > 16384:
                 return self.fail(400, "bad_request", "The result does not match the contract.")
             error = case.get("result_error")

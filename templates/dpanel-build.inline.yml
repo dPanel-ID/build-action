@@ -94,12 +94,13 @@ jobs:
           readonly LOG_TAIL_MAX_BYTES=8192
           # Build variable values shorter than this are not masked (see mask_secrets).
           readonly MASK_MIN_LENGTH=4
+          # An absolute path of plain characters, with no "." or ".." component.
+          readonly SAFE_PATH='^(/(?!\.\.?(/|$))[A-Za-z0-9._+@-]+)+$'
           readonly DEFAULT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           # The action's own folder inside the build container (build variables file,
           # command file). It is never inside the application folder, so it is never
           # packed.
           readonly CTR_DIR="/.dpanel-build"
-          readonly RUNTIME_ROOT="/opt/dpanel/runtimes"
 
           STATE="${DPANEL_STATE_DIR:-${RUNNER_TEMP:-/tmp}/dpanel-build}"
           SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -121,8 +122,10 @@ jobs:
           one_line() { printf '%s' "$1" | tr -d '\000-\037\177' | cut -c1-300; }
 
           # Stops the current command with a message for the person reading the run.
+          # The message is kept for the failure report (failure.message).
           die() {
             printf '::error::%s\n' "$(escape_data "$*")"
+            if [[ -d "$STATE" ]]; then printf '%s' "$*" >"$STATE/last_error" 2>/dev/null || true; fi
             exit 1
           }
 
@@ -293,8 +296,9 @@ jobs:
           #  target: {os, arch, arch_uname, libc, libc_version, distro, distro_version, key},
           #  path, user, home, workdir, steps: [{name, commands: [...]}],
           #  variables: [{key, value, mask}],
-          #  runtimes: [{name, version, tool, plugin: null|{url, ref}, os_packages: {manager, packages}, settings}],
-          #  mise: null|{version, sha256: {amd64, arm64}, env},
+          #  runtimes: [{name, version, tool, plugin: null|{url, ref}, os_packages: {manager, packages}, settings,
+          #              path, install_path}],
+          #  mise: null|{version, sha256: {amd64, arm64}, env, installs_dir, runtime_root},
           #  output: {provider, container_id, container_name, name, upload_url, content_type, max_bytes},
           #  manifest,
           #  report_log_tail, heartbeat_seconds, deadline}
@@ -328,10 +332,13 @@ jobs:
                     name: (.name | str), version: (.version | str), tool: (if has("tool") then (.tool | str) else (.name | str) end),
                     plugin: (if (.plugin | type) == "object" then {url: (.plugin.url | str), ref: (.plugin.ref | str)} else null end),
                     os_packages: {manager: (.os_packages.manager // "apt" | str), packages: (.os_packages.packages // [] | map(tostring))},
+                    path: (.path | str), install_path: (.install_path | str),
                     settings: (.settings // {})
                   }],
                   mise: (if ($a.mise | type) == "object"
-                         then {version: ($a.mise.version | str), sha256: ($a.mise.sha256 // {}), env: ($a.mise.env // {})}
+                         then {version: ($a.mise.version | str), sha256: ($a.mise.sha256 // {}), env: ($a.mise.env // {}),
+                               installs_dir: ($a.mise.installs_dir // "/usr/local/share/mise/installs" | str),
+                               runtime_root: ($a.mise.runtime_root // "/opt/dpanel/runtimes" | str)}
                          else null end),
                   output: {
                     provider: ($a.output.provider | str), container_id: ($a.output.container_id | str),
@@ -503,7 +510,19 @@ jobs:
               jq -e '.mise != null and (.mise.version | test("^[0-9][0-9A-Za-z.+-]*$"))
                      and (.mise.env | type == "object" and all(keys[]; test("^[A-Za-z_][A-Za-z0-9_]*$")))' "$s" >/dev/null ||
                 die "dPanel's build declares runtimes but no valid mise (version, checksums, environment)."
+              # Runtime path rule (contract §1.3): every runtime at exactly the
+              # server's absolute paths, under mise's installs folder and dPanel's
+              # runtime root.
+              jq -e --arg safe "$SAFE_PATH" '
+                def under($root): startswith($root + "/");
+                (.mise.installs_dir | test($safe) and endswith("/installs")) and (.mise.runtime_root | test($safe))
+                and (.mise.installs_dir as $installs | .mise.runtime_root as $root
+                     | all(.runtimes[] | select(.tool != "");
+                           (.path | test($safe) and under($root)) and (.install_path | test($safe) and under($installs))))' "$s" >/dev/null ||
+                die "dPanel's build has no valid runtime paths (path, install_path, installs_dir, runtime_root)."
             fi
+            jq -e --arg safe "$SAFE_PATH" '.runtimes | all(.[]; (.path == "" or (.path | test($safe))) and (.install_path == "" or (.install_path | test($safe))))' "$s" >/dev/null ||
+              die "dPanel's build has a runtime path that is not valid."
           }
 
           # Registers with ::add-mask:: (each line of a multi-line value), before
@@ -742,10 +761,13 @@ jobs:
           readonly KNOWN_RUNTIME_SETTINGS='["global_packages", "profile", "components", "home"]'
 
           # Declared runtimes, installed exactly as dPanel says the server's runtime
-          # installer does: OS packages, mise at dPanel's version and checksum with
-          # dPanel's environment, the mise plugin when there is one, system installs,
-          # then /opt/dpanel/runtimes/<name>/<version>/bin on PATH. A runtime whose tool
-          # is "" is not installed with mise (the image or the build provides it).
+          # installer does, at exactly the server's absolute paths (runtime path rule):
+          # OS packages, mise at dPanel's version and checksum with dPanel's
+          # environment, the mise plugin when there is one, system installs into
+          # install_path, then path/bin first on PATH. Output that links into a runtime
+          # (a virtualenv's interpreter, for example) then points at the same place on
+          # the server. A runtime whose tool is "" is not installed with mise (the
+          # image or the build provides it).
           install_runtimes() {
             BUILD_PATH=$DEFAULT_PATH
             (($(spec '[.runtimes[] | select(.tool != "")] | length') > 0)) || {
@@ -782,13 +804,16 @@ jobs:
             {
               printf 'set -eu\n'
               jq -r '.mise.env // {} | to_entries[] | select(.key != "PATH") | "export \(.key)=\(.value | tostring | @sh)"' "$STATE/spec.json"
+              # mise's system installs land in <system data dir>/installs: the server's
+              # installs_dir, so the tools sit at the server's absolute paths.
+              jq -r '"export MISE_SYSTEM_DATA_DIR=\(.mise.installs_dir | rtrimstr("/installs") | @sh)"' "$STATE/spec.json"
               cat <<EOT
           export PATH='$DEFAULT_PATH'
           triple="\$(uname -m)-unknown-linux-gnu"
           curl -fsSL --retry 3 -o /usr/local/bin/mise.download 'https://github.com/jdx/mise/releases/download/v$version/mise-v$version-linux-$label'
           echo '$sha  /usr/local/bin/mise.download' | sha256sum -c - >/dev/null || { echo 'The mise download does not match the checksum dPanel sent.' >&2; exit 1; }
           chmod 755 /usr/local/bin/mise.download && mv /usr/local/bin/mise.download /usr/local/bin/mise
-          mkdir -p /etc/mise '$RUNTIME_ROOT'
+          mkdir -p /etc/mise '$(spec .mise.runtime_root)'
           cp '$CTR_DIR/mise-config.toml' /etc/mise/config.toml && chmod 644 /etc/mise/config.toml
           # dpanel_link <bin folders, one per line> <runtime folder>: <runtime folder>/bin.
           dpanel_link() {
@@ -808,8 +833,8 @@ jobs:
             fi
           }
           EOT
-              jq -r --arg root "$RUNTIME_ROOT" '.runtimes[]
-                | ($root + "/" + .name + "/" + .version) as $dir
+              jq -r '.runtimes[]
+                | .path as $dir
                 | if .tool == "" then
                     "echo \("runtime " + .name + " is not installed with mise; the image or the build provides it" | @sh)"
                   else
@@ -820,6 +845,7 @@ jobs:
                     | "echo \("installing " + $install | @sh)",
                       (if .plugin != null then "mise plugin install --force \(.tool | @sh) \((.plugin.url + "#" + .plugin.ref) | @sh)" else empty end),
                       "(cd / && mise install --system \(if (.settings.home // "") != "" then "--force " else "" end)\($install | @sh))",
+                      "[ -e \(.install_path | @sh) ] || { echo \("runtime_path_mismatch: " + .tool + " " + .version + " is not at " + .install_path + ", where the server has it" | @sh) >&2; exit 1; }",
                       (if (.settings.home // "") != "" then
                          # home and version are validated: no quote, $ or backquote.
                          "dpanel_link \"\(.settings.home)/rustup/toolchains/\(.version)-$triple/bin\" \($dir | @sh)"
@@ -835,7 +861,7 @@ jobs:
             local prefix="" dir
             while IFS= read -r dir; do
               prefix="${prefix}${dir}:"
-            done < <(jq -r --arg root "$RUNTIME_ROOT" '.runtimes[] | select(.tool != "") | $root + "/" + .name + "/" + .version + "/bin"' "$STATE/spec.json")
+            done < <(jq -r '.runtimes[] | select(.tool != "") | .path + "/bin"' "$STATE/spec.json")
             BUILD_PATH="${prefix}${DEFAULT_PATH}"
           }
 
@@ -855,11 +881,14 @@ jobs:
             printf 'Build variables: %s\n' "$(spec '[.variables[].key] | if length == 0 then "none" else join(", ") end')"
           }
 
-          # Records a failure for the report: the step (index -1 outside the steps),
+          # record_failure <index> <name> <exit code> [log file] [code] [message]:
+          # records a failure for the report: the step (index -1 outside the steps),
           # the exit code and the last lines of its output with every masked value
-          # replaced by ***.
+          # replaced by ***. Outside the steps it also records a code (checkout_failed,
+          # setup_failed, pack_failed, release_asset_upload_failed, ...) and a message
+          # of at most 300 characters (contract §1.5).
           record_failure() {
-            local index=$1 name=$2 exit_code=$3 log_file=${4:-} tail_text=${5:-}
+            local index=$1 name=$2 exit_code=$3 log_file=${4:-} code=${5:-} message=${6:-} tail_text=""
             if [[ -n "$log_file" && -f "$log_file" ]]; then
               tail_text=$(tail -n "$LOG_TAIL_LINES" "$log_file" | jq -R -s -r \
                 --slurpfile secrets "$STATE/private/secrets.json" --argjson max "$LOG_TAIL_MAX_BYTES" '
@@ -870,8 +899,19 @@ jobs:
                 | join("\n")
                 | if utf8bytelength > $max then .[-($max / 4 | floor):] else . end')
             fi
+            if ((index < 0)); then
+              [[ -n "$code" ]] || code="${name//[^a-z0-9]/_}_failed"
+              [[ -n "$message" ]] || message=$(cat "$STATE/last_error" 2>/dev/null || true)
+              [[ -n "$message" ]] || message="The build failed during $name."
+            fi
             jq -n --argjson index "$index" --arg name "$(one_line "$name")" --argjson exit_code "$exit_code" --arg tail "$tail_text" \
-              '{step_index: $index, step_name: $name[:128], exit_code: $exit_code, log_tail: $tail}' >"$STATE/failure.json"
+              --arg code "$code" --arg message "$message" --slurpfile secrets <(cat "$STATE/private/secrets.json" 2>/dev/null || echo '[]') '
+              {step_index: $index, step_name: $name[:128], exit_code: $exit_code, log_tail: $tail}
+              + (if $index < 0 then
+                   {code: $code,
+                    message: (reduce ($secrets[0] // [])[] as $s ($message; split($s) | join("***"))
+                              | gsub("[\u0000-\u001f\u007f]"; " ") | .[:300])}
+                 else {} end)' >"$STATE/failure.json"
           }
 
           # Seconds until dPanel's deadline (0 when it gave none).
@@ -943,22 +983,36 @@ jobs:
           # ---------------------------------------------------------------- package
 
           # Refuses what the server would refuse, with a clearer message: special
-          # files and links that leave the application folder.
+          # files, and links that leave the application folder unless they point into
+          # a declared runtime's path or install_path and the target exists there
+          # (runtime path rule: the server has the runtime at the same place).
           check_tree() {
-            local src="$STATE/src" target link dest resolved bad
+            local src="$STATE/src" target link dest resolved bad relative prefix allowed
+            local -a runtime_paths=()
             target=$(spec .path)
             bad=$(find "$src" -path "$src/.git" -prune -o \( -type b -o -type c -o -type p -o -type s \) -print | head -n 1)
             [[ -z "$bad" ]] || die "The build left a device, pipe or socket file (${bad#"$src"/}); remove it in the build commands."
+            mapfile -t runtime_paths < <(jq -r '.runtimes[] | .path, .install_path | select(. != "")' "$STATE/spec.json")
             while IFS= read -r -d '' link; do
               dest=$(readlink "$link")
+              relative=${link#"$src"}
+              # Where the link points, as an absolute path in the build container
+              # (the application folder is at the server's path there).
               if [[ "$dest" == /* ]]; then
                 resolved=$(realpath -m -s "$dest")
-                [[ "$resolved" == "$target" || "$resolved" == "$target"/* ]] && continue
               else
-                resolved=$(realpath -m -s "$(dirname "$link")/$dest")
-                [[ "$resolved" == "$src" || "$resolved" == "$src"/* ]] && continue
+                resolved=$(realpath -m -s "$target$(dirname "$relative")/$dest")
               fi
-              die "The link ${link#"$src"/} points outside the application folder; the server would refuse the build."
+              [[ "$resolved" == "$target" || "$resolved" == "$target"/* ]] && continue
+              allowed=false
+              for prefix in "${runtime_paths[@]}"; do
+                if [[ "$resolved" == "$prefix" || "$resolved" == "$prefix"/* ]]; then
+                  croot test -e "$resolved" && allowed=true
+                  break
+                fi
+              done
+              [[ "$allowed" == true ]] && continue
+              die "The link ${relative#/} points outside the application folder (to $resolved); the server would refuse the build."
             done < <(find "$src" -path "$src/.git" -prune -o -type l -print0)
           }
 
@@ -996,7 +1050,7 @@ jobs:
           # upload (step index -1) with a stable error code and GitHub's status.
           upload_failed() {
             local message="$1: $3 (GitHub answered HTTP $2)."
-            record_failure -1 upload 1 "" "$message"
+            record_failure -1 upload 1 "" "$1" "$message"
             set_output error-code "$1"
             die "$message"
           }
@@ -1167,6 +1221,7 @@ jobs:
                 $failure[0] as $f
                 | {status: "failed", commit: (if $commit != "" then $commit else $build_commit end),
                    failure: ({step_index: $f.step_index, step_name: $f.step_name, exit_code: $f.exit_code}
+                             + (if $f.code then {code: $f.code, message: $f.message} else {} end)
                              + (if $tail and $f.log_tail != "" then {log_tail: $f.log_tail} else {} end))}' >"$body"
             fi
             code=$(client_result "$body")

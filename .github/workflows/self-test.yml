@@ -1,6 +1,6 @@
 # Tests the action on every pull request: the script's unit tests against a
 # mock dPanel and a mock of GitHub's release asset upload, then the real
-# action (uses: ./) building four example definitions on amd64 and arm64.
+# action (uses: ./) building five example definitions on amd64 and arm64.
 # Each job makes its own draft release, lets the action upload the build
 # there, checks it the way a server would, and deletes that release again.
 # No other action runs here; checkout is plain git.
@@ -51,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        case: [interpreted, static, jvm, runtimes]
+        case: [interpreted, static, jvm, runtimes, venv]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:
