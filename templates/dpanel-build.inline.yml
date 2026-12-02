@@ -595,7 +595,13 @@ jobs:
             mkdir -p "$ctr"
             chmod 711 "$ctr"
             log "starting $image ($platform)"
-            docker pull -q --platform "$platform" "$image" >/dev/null || die "Could not pull the build image $image for $platform."
+            # Registries answer 429/5xx now and then: three tries before giving up.
+            local attempt
+            for attempt in 1 2 3; do
+              docker pull -q --platform "$platform" "$image" >/dev/null && break
+              ((attempt < 3)) || die "Could not pull the build image $image for $platform."
+              sleep $((attempt * 10))
+            done
             docker run -d --name "$name" --platform "$platform" --entrypoint sleep \
               -v "$STATE/src:$(spec .path)" -v "$ctr:$CTR_DIR" \
               "$image" infinity >/dev/null || die "Could not start the build container ($image)."
