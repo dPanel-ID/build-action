@@ -81,8 +81,6 @@ def main(case_file, record_file, archive_file, case, asset_file):
             assert any(target == p or target.startswith(p + "/") for p in runtime_paths), \
                 f"{member.name} links outside the application and the runtimes: {target}"
             runtime_links += 1
-    if case == "venv":
-        assert runtime_links >= 1, "the virtualenv has no link into the Python runtime"
         names = tar.getnames()
         assert all(n == "." or (n.startswith("./") and "/../" not in n) for n in names), names
         assert not [n for n in names if n == "./.git" or n.startswith("./.git/")], "archive holds .git"
@@ -99,6 +97,8 @@ def main(case_file, record_file, archive_file, case, asset_file):
             machine = struct.unpack_from("<H", head, 18)[0]
             assert head[4] == 2 and head[5] == 1 and machine == ELF_MACHINE, f"{member.name}: ELF machine {machine}"
             elf_files += 1
+    if case == "venv":
+        assert runtime_links >= 1, "the virtualenv has no link into the Python runtime"
     if case in ("static", "runtimes"):
         assert elf_files >= 1, f"the {case} case built no ELF file"
     print(f"ok: {case} on {platform.machine()}: {len(names)} entries, {elf_files} ELF files, "
