@@ -1,0 +1,100 @@
+# Tests the action on every pull request: the script's unit tests against a
+# mock dPanel, then the real action (uses: ./) building three example
+# definitions on amd64 and arm64, checked the way a server checks a build.
+# Only GitHub's own upload-artifact runs here (inside the action); checkout
+# is plain git.
+name: self-test
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$REPO.git" "$SHA"
+          git checkout -q FETCH_HEAD
+      - name: Lint
+        run: |
+          shellcheck -x dpanel-build.sh scripts/*.sh
+          scripts/render-inline.sh --check
+      - name: Unit tests (mock dPanel, real Docker)
+        run: python3 -m unittest discover -s tests -v
+
+  action:
+    # Same-repository pull requests only: a fork's run gets no OIDC token.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: unit
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        case: [interpreted, static, jvm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    steps:
+      - name: Check out
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$SHA"
+          git checkout -q FETCH_HEAD
+      - name: Start the mock dPanel
+        id: mock
+        env:
+          CASE: ${{ matrix.case }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 tests/e2e_case.py "$CASE" "$SHA" "$RUNNER_TEMP/case.json" >> "$GITHUB_OUTPUT"
+          echo "commit=$SHA" >> "$GITHUB_OUTPUT"
+          nohup python3 tests/mock_dpanel.py --any-token --port 8765 \
+            --case "$RUNNER_TEMP/case.json" --record "$RUNNER_TEMP/requests.jsonl" > "$RUNNER_TEMP/mock.log" 2>&1 &
+          for _ in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done
+      - name: Build with the action
+        id: build
+        uses: ./
+        with:
+          build: ${{ steps.mock.outputs.BUILD_ID }}
+          commit: ${{ steps.mock.outputs.commit }}
+          nonce: ${{ steps.mock.outputs.NONCE }}
+          workflow-version: "1"
+          dpanel-url: http://127.0.0.1:8765
+      - name: Check the build as a server would
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.build.outputs.artifact-id }}
+          CASE: ${{ matrix.case }}
+          STATUS: ${{ steps.build.outputs.status }}
+        run: |
+          test "$STATUS" = succeeded
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o "$RUNNER_TEMP/artifact.zip" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip"
+          python3 tests/e2e_verify.py "$RUNNER_TEMP/case.json" "$RUNNER_TEMP/requests.jsonl" \
+            "$RUNNER_TEMP/artifact.zip" "$CASE"
+      - name: Mock dPanel log
+        if: failure()
+        run: |
+          cat "$RUNNER_TEMP/mock.log" || true
+          jq -c 'select(.kind == "api") | {path, auth_ok, type: .body.type, status: .body.status}' \
+            "$RUNNER_TEMP/requests.jsonl" || true

@@ -1,0 +1,243 @@
+# dPanel build action
+
+Build your [dPanel](https://dnocs.devetek.app) application on GitHub Actions
+instead of on the server that runs it. Your server then only downloads the
+finished build, so your live application stays fast while you deploy.
+
+The action runs **your own build commands**, the ones in your application's
+definition in dPanel, exactly as your server would run them. It contains no
+language or framework logic.
+
+No secret is stored anywhere: the run proves itself to dPanel with GitHub's
+OIDC token, and dPanel checks that it comes from your repository, your
+workflow file and the run dPanel started.
+
+## Use it
+
+You don't write the workflow yourself. In dPanel, open your application →
+**Settings** → **Where dPanel builds this app** → **GitHub Actions**. dPanel
+then either opens a pull request that adds `.github/workflows/dpanel-build.yml`
+to your repository, or shows you the file to add yourself (also
+`dnocs application update --id <id> --print-workflow`). Merge it to your
+default branch and to the branch you deploy, and deploy as usual.
+
+The file looks like this (`templates/dpanel-build.pinned.yml`):
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 120
+    steps:
+      - uses: dPanel-ID/build-action@<40-character commit SHA>
+        with:
+          build: ${{ inputs.build }}
+          commit: ${{ inputs.commit }}
+          nonce: ${{ inputs.nonce }}
+          workflow-version: "1"
+          dpanel-url: https://pawon.devetek.app
+```
+
+It runs only when dPanel starts it (`workflow_dispatch`); pushes and pull
+requests never start it.
+
+## What happens in a run
+
+1. **Claim.** The action asks GitHub for an OIDC token (audience
+   `dpanel-build`) and sends it to dPanel with the build ID and nonce from the
+   workflow inputs, plus the runner's `uname -s` and `uname -m`. dPanel
+   answers with the build: your definition's build steps and folder, your
+   build variables, the runtimes your definition declares and the target
+   (operating system, architecture, C library, distribution) of the server the
+   build is for.
+2. **Mask.** Every build variable value is masked in the run log
+   (`::add-mask::`) before anything runs. Only dPanel's own public target
+   facts (`DPANEL_TARGET_*`, `DPANEL_BUILD_*`, such as `linux` or `amd64`)
+   are not masked.
+3. **Check out** the exact commit with plain `git` and the job's own token
+   (`contents: read`).
+4. **Build** inside a container of the target distribution (for example
+   `ubuntu:24.04`), with your checkout at the same absolute path and as a
+   user of the same name as on your server. Runtimes your definition declares
+   are installed with [mise](https://mise.jdx.dev) at a pinned version, the
+   same way dPanel installs them on servers. The build variables reach each
+   command from a 0600 file, never from a command line. Each step runs with
+   `sh`, in order; the first failing command stops the build. Nothing is added,
+   dropped or reordered.
+5. **Heartbeat.** A background loop tells dPanel the build is alive every 30
+   seconds (at most every 60), so a long silent step is not mistaken for a
+   stalled build. If dPanel answers that the build was stopped, the action
+   stops at once and uploads nothing.
+6. **Pack** the whole working tree, without `.git` and without the variables
+   file, into one `dpanel-build.tar.gz`, with dPanel's manifest
+   `.dpanel-build.json` at its root (see [The archive](#the-archive)).
+7. **Upload** it with GitHub's own `actions/upload-artifact`, pinned to a
+   full commit SHA, with a short retention (1 to 3 days, set by dPanel) and
+   no compression.
+8. **Report** to dPanel: the archive's SHA-256 and size and the artifact's ID
+   and digest; or, on failure, the failed step, its exit code and (unless
+   dPanel turned it off) its last 50 lines, at most 8 KiB, with every masked
+   value replaced by `***`.
+
+The target platform decides how it builds: a build for an `arm64` server runs
+on an `arm64` runner (`ubuntu-24.04-arm`), in an `arm64` container. The action
+refuses to build for another architecture than the runner's, unless dPanel's
+answer says your definition opted in to cross-compiling.
+
+Your server then downloads the artifact, checks its size and SHA-256 against
+the values dPanel recorded, checks the manifest and every program's CPU
+architecture and libraries, and unpacks it. If anything does not match, it
+builds on the server or stops the deploy, as you chose in Settings.
+
+## Inputs and outputs
+
+| Input | Required | Meaning |
+| --- | --- | --- |
+| `build` | yes | dPanel build ID (`rb_` + 20 characters), from the workflow input |
+| `commit` | yes | full 40-character commit SHA to build, from the workflow input |
+| `nonce` | yes | one-time value (64 hex characters), from the workflow input |
+| `workflow-version` | no, `1` | version in the workflow file's `# Managed by dPanel. Version N.` header |
+| `dpanel-url` | yes | dPanel API address, `https://` only |
+| `github-token` | no, `github.token` | token for the checkout, also given to the build as `DPANEL_SYSTEM_GIT_TOKEN`; the job's own read-only token is enough |
+
+| Output | Meaning |
+| --- | --- |
+| `status` | `succeeded` or `failed` |
+| `artifact-id` | ID of the uploaded GitHub Actions artifact |
+| `artifact-digest` | SHA-256 of the artifact zip, as GitHub reports it |
+| `sha256` | SHA-256 of `dpanel-build.tar.gz`, the value servers check |
+| `size` | size of `dpanel-build.tar.gz` in bytes |
+
+## The archive
+
+`dpanel-build.tar.gz`, uploaded as the only file of the artifact
+`dpanel-build-<build ID>` (GitHub serves it as a zip around that one file):
+
+- a gzip tar of the whole working tree after the build, paths relative to the
+  application folder (`./...`), no `.git`, no owners (`0:0`), hard links
+  stored as files, normal file modes;
+- no device, pipe or socket files and no symbolic link pointing outside the
+  application folder (the action refuses these before packing, as the server
+  would);
+- `.dpanel-build.json` at its root: dPanel's manifest, written verbatim:
+
+```json
+{
+  "version": 1,
+  "application_id": "145",
+  "build_id": "rb_d4kq2m1t0e8g6h3j5abc",
+  "commit": "db951b0d96b1f8ad5dfa18901f4e63f81ce52c44",
+  "target": {
+    "os": "linux", "arch": "amd64", "libc": "glibc",
+    "distro": "ubuntu", "distro_version": "24.04", "libc_version": "2.39"
+  }
+}
+```
+
+The server installs it with the `prebuilt.yml` task of dPanel's
+`dpanel-build` role, which refuses a manifest for another application, build,
+commit or target.
+
+## For security reviewers
+
+### Permissions
+
+The workflow asks for two permissions and nothing else:
+
+| Permission | Why |
+| --- | --- |
+| `contents: read` | check out the commit to build |
+| `id-token: write` | get the OIDC token that proves the run to dPanel |
+
+Uploading an artifact needs no extra permission. The action never writes to
+your repository, never creates tags or releases and never reads other
+repositories.
+
+### What runs
+
+- `action.yml`: a composite action of three steps: `dpanel-build.sh prepare`,
+  `actions/upload-artifact` (GitHub's own, pinned to
+  `cf430e030ddbb5b0abf93d22962f4752f3646cd9`, v7.0.2), `dpanel-build.sh report`.
+- `dpanel-build.sh`: one bash script, about 950 lines, using only `bash`,
+  `curl`, `jq`, `git`, `tar`, `gzip`, `sha256sum` and `docker`. No npm
+  package, no download of other code except:
+  - the container image dPanel names for your target distribution, pulled
+    from its public registry (for example `ubuntu:24.04`);
+  - inside that container, the distribution's own packages (`ca-certificates
+    curl git xz-utils unzip libatomic1`) and, only when your definition
+    declares runtimes, mise `2026.11.6` from its GitHub release, checked
+    against a pinned SHA-256, and the runtimes mise installs.
+- Your own build commands.
+
+### What leaves your organisation, and to whom
+
+| Data | Goes to | When |
+| --- | --- | --- |
+| Source code | nowhere: checked out on your runner only | |
+| OIDC token (signed: repository, owner, workflow, run, ref, environment) | dPanel API | every call |
+| Runner `uname -s` / `uname -m`, action version | dPanel API | claim |
+| Step names, step status, phase | dPanel API | while building |
+| Last 50 lines (8 KiB) of a failed step, masked | dPanel API | on failure, unless dPanel's answer turns it off |
+| Archive SHA-256 and size, artifact ID, name and digest | dPanel API | at the end |
+| The built output | your own GitHub Actions artifact storage | upload |
+
+Build variables travel only from dPanel to the run. They are never sent back
+to dPanel, never printed and never packed. **A value you transform** (base64,
+part of a URL) **escapes masking**: don't print it in your build commands,
+especially in public repositories, whose run logs everyone can read.
+
+### Pin, fork or inline
+
+- **Pinned** (default, `templates/dpanel-build.pinned.yml`): the action by its
+  full 40-character commit SHA. This works with the "require actions to be
+  pinned to a full-length commit SHA" policy, and you review exactly the
+  code that runs. A new version reaches you as a pull request from dPanel, or
+  as a new file to copy.
+- **Fork** (`templates/dpanel-build.fork.yml`): for organisations that allow
+  only their own actions. Fork or mirror this repository into your
+  organisation, review it, and point the workflow at your copy by full SHA
+  (`your-org/dpanel-build-action@<sha>`). In dPanel: Settings → organisation
+  options → "Use our copy of the action". A mirror needs nothing from
+  dPanel-ID at run time.
+- **Inline** (`templates/dpanel-build.inline.yml`): no third-party action at
+  all. The workflow file contains `dpanel-build.sh` verbatim, so the whole
+  script is reviewed in your own repository; the only action used is
+  GitHub's own `actions/upload-artifact`, pinned to a full SHA. It is
+  generated from the same script (`scripts/render-inline.sh`), and the
+  self-test fails when the two differ.
+
+To find the full SHA of a release: `git ls-remote
+https://github.com/dPanel-ID/build-action refs/tags/<tag>` (or the commit you
+reviewed), and use all 40 characters.
+
+### Runners
+
+GitHub-hosted runners work out of the box. Self-hosted runners need Linux,
+Docker (or a Docker-compatible CLI), bash, curl, jq, git, GNU tar,
+sha256sum and `timeout`, and network access to the dPanel API, the container
+registry, the distribution's package mirrors and, for declared runtimes,
+GitHub releases and the runtimes' download hosts.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -v   # Linux with Docker
+shellcheck -x dpanel-build.sh scripts/*.sh
+scripts/render-inline.sh                   # after every change to dpanel-build.sh
+```
+
+- `tests/mock_dpanel.py`: a mock of dPanel's runner API (claim, events,
+  result) that checks the request shapes of the API contract.
+- `tests/test_dpanel_build.py`: the script against the mock, with real Docker:
+  success, failed step with a masked log tail, log tail turned off, refused
+  claim, wrong architecture, cancel, a link leaving the folder, failed upload,
+  bad inputs.
+- `.github/workflows/self-test.yml`: on pull requests, the unit tests, then
+  the real action (`uses: ./`) on `ubuntu-24.04` and `ubuntu-24.04-arm`
+  building three example definitions (`tests/examples`: an interpreted app,
+  a static binary, a JAR; test cases only), each checked from the
+  downloaded artifact the way a server checks it.

@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Tests of dpanel-build.sh against the mock dPanel (tests/mock_dpanel.py).
+
+They run the real script with real Docker on Linux: claim, checkout from a
+local git repository, the build container, the steps, packing and the
+report. The upload step of the action (actions/upload-artifact) is played by
+the test: it passes the outcome and an artifact ID to "report".
+
+  python3 -m unittest discover -s tests -v
+
+Needs Linux with bash, curl, jq, git, GNU tar, sha256sum and Docker. Set
+DPANEL_TEST_IMAGE / DPANEL_TEST_DISTRO / DPANEL_TEST_DISTRO_VERSION to use
+another image than ubuntu:24.04.
+"""
+
+import hashlib
+import io
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+import mock_dpanel
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "dpanel-build.sh")
+BUILD_ID = "rb_test0000000000000001"
+NONCE = "ab" * 32
+IMAGE = os.environ.get("DPANEL_TEST_IMAGE", "ubuntu:24.04")
+DISTRO = os.environ.get("DPANEL_TEST_DISTRO", "ubuntu")
+DISTRO_VERSION = os.environ.get("DPANEL_TEST_DISTRO_VERSION", "24.04")
+ARCH = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+OTHER_ARCH = "arm64" if ARCH == "amd64" else "amd64"
+SECRET = "s3cr3t-Value-42"
+APP_PATH = "/home/alice/apps/shop"
+
+
+def tools_present():
+    if platform.system() != "Linux":
+        return False
+    for tool in ("bash", "curl", "jq", "git", "tar", "sha256sum", "docker"):
+        if shutil.which(tool) is None:
+            return False
+    return subprocess.run(["docker", "info"], capture_output=True).returncode == 0
+
+
+@unittest.skipUnless(tools_present(), "needs Linux with Docker, curl, jq, git and GNU tar")
+class BuildActionTest(unittest.TestCase):
+
+    def setUp(self):
+        base = os.environ.get("DPANEL_TEST_TMP") or None
+        self.tmp = tempfile.mkdtemp(prefix="dpanel-build-test-", dir=base)
+        self.record = os.path.join(self.tmp, "requests.jsonl")
+        self.commit = self.make_repository()
+        self.server = None
+
+    def tearDown(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ------------------------------------------------------------ fixtures
+
+    def make_repository(self):
+        """A bare repository GITHUB_REPOSITORY points at, with an app/ folder."""
+        work = os.path.join(self.tmp, "work")
+        os.makedirs(os.path.join(work, "app"))
+        with open(os.path.join(work, "app", "index.txt"), "w") as handle:
+            handle.write("source\n")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", work]
+        subprocess.run(["git", "init", "-q", work], check=True)
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "fixture"], check=True)
+        bare = os.path.join(self.tmp, "server", "acme", "shop.git")
+        os.makedirs(os.path.dirname(bare))
+        subprocess.run(["git", "clone", "-q", "--bare", work, bare], check=True)
+        subprocess.run(["git", "-C", bare, "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+        return subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    def claim(self, steps, **extra):
+        target = {"os": "linux", "arch": ARCH, "arch_uname": platform.machine(), "libc": "glibc",
+                  "libc_version": "unknown", "distro": DISTRO, "distro_version": DISTRO_VERSION,
+                  "key": f"linux/{ARCH}/glibc/{DISTRO}-{DISTRO_VERSION}"}
+        target.update(extra.pop("target", {}))
+        manifest_target = {k: target[k] for k in ("os", "arch", "libc", "distro", "distro_version")}
+        data = {
+            "build_id": BUILD_ID, "application_id": "145", "commit": self.commit, "ref": "refs/heads/main",
+            "target": target, "strategy": "native", "image": IMAGE, "path": APP_PATH, "user": "alice",
+            "workdir": "app", "steps": steps,
+            "variables": [
+                {"key": "GREETING", "value": "hello"},
+                {"key": "API_KEY", "value": SECRET},
+                {"key": "DPANEL_TARGET_ARCH", "value": target["arch"]},
+                {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions"},
+            ],
+            "runtimes": [],
+            "artifact": {"name": f"dpanel-build-{BUILD_ID}", "file": "dpanel-build.tar.gz",
+                         "retention_days": 1, "max_bytes": 1073741824},
+            "manifest": {"version": 1, "application_id": "145", "build_id": BUILD_ID, "commit": self.commit,
+                         "target": manifest_target},
+            "heartbeat_seconds": 5,
+            "deadline": "2099-01-01T00:00:00Z",
+        }
+        data.update(extra)
+        return data
+
+    def start(self, claim, **case):
+        case = {"claim": claim, "nonce": NONCE, **case}
+        self.server, port = mock_dpanel.serve(case, self.record)
+        return port
+
+    def env(self, port, **extra):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "DPANEL_STATE_DIR": os.path.join(self.tmp, "state"),
+            "DPANEL_URL": f"http://127.0.0.1:{port}",
+            "DPANEL_BUILD_ID": BUILD_ID,
+            "DPANEL_BUILD_NONCE": NONCE,
+            "DPANEL_BUILD_COMMIT": self.commit,
+            "DPANEL_WORKFLOW_VERSION": "1",
+            "DPANEL_GITHUB_TOKEN": "ghs_testtoken0123456789",
+            "DPANEL_RETRY_SECONDS": "0",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": f"http://127.0.0.1:{port}/oidc?api-version=2.0",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": mock_dpanel.OIDC_REQUEST_TOKEN,
+            "GITHUB_SERVER_URL": "file://" + os.path.join(self.tmp, "server"),
+            "GITHUB_REPOSITORY": "acme/shop",
+            "GITHUB_OUTPUT": os.path.join(self.tmp, "output"),
+            "RUNNER_TEMP": self.tmp,
+        }
+        env.update(extra)
+        return env
+
+    def run_script(self, command, env):
+        return subprocess.run(["bash", SCRIPT, command], env=env, capture_output=True, text=True, timeout=900)
+
+    def requests(self, path_suffix=None):
+        if not os.path.exists(self.record):
+            return []
+        with open(self.record) as handle:
+            entries = [json.loads(line) for line in handle]
+        api = [e for e in entries if e["kind"] == "api"]
+        return [e for e in api if path_suffix is None or e["path"].endswith(path_suffix)]
+
+    def outputs(self):
+        values = {}
+        if os.path.exists(os.path.join(self.tmp, "output")):
+            with open(os.path.join(self.tmp, "output")) as handle:
+                for line in handle:
+                    key, _, value = line.rstrip("\n").partition("=")
+                    values[key] = value
+        return values
+
+    def prepare_and_keep_archive(self, env):
+        result = self.run_script("prepare", env)
+        archive = self.outputs().get("archive-path")
+        kept = None
+        if archive and os.path.exists(archive):
+            kept = os.path.join(self.tmp, "kept.tar.gz")
+            shutil.copy(archive, kept)
+        return result, kept
+
+    # --------------------------------------------------------------- tests
+
+    def test_builds_packs_and_reports(self):
+        steps = [
+            {"name": "Facts", "commands": [
+                'mkdir -p dist && printf "%s" "$GREETING" > dist/greeting.txt',
+                'printf "%s %s %s %s %s" "$(id -un)" "$(pwd)" "$HOME" "$DPANEL_TARGET_ARCH" '
+                '"${DPANEL_SYSTEM_GIT_TOKEN:+token}" > dist/facts.txt']},
+            {"name": "Print", "commands": ['echo "key is $API_KEY"', "ln -s greeting.txt dist/link.txt"]},
+        ]
+        port = self.start(self.claim(steps))
+        env = self.env(port)
+        prepared, archive = self.prepare_and_keep_archive(env)
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assertIsNotNone(archive)
+        if os.environ.get("DPANEL_TEST_KEEP_ARCHIVE"):
+            # For a manual check with the server's verifier (README, Tests).
+            shutil.copy(archive, os.environ["DPANEL_TEST_KEEP_ARCHIVE"])
+            with open(os.environ["DPANEL_TEST_KEEP_ARCHIVE"] + ".commit", "w") as handle:
+                handle.write(self.commit)
+
+        # Masking: every variable value, never dPanel's public target facts.
+        self.assertIn(f"::add-mask::{SECRET}", prepared.stdout)
+        self.assertIn("::add-mask::hello", prepared.stdout)
+        self.assertNotIn(f"::add-mask::{ARCH}\n", prepared.stdout)
+        self.assertNotIn("::add-mask::github_actions", prepared.stdout)
+
+        claim = self.requests("/claim")[0]
+        self.assertTrue(claim["auth_ok"])
+        self.assertEqual(set(claim["body"]), {"build_id", "nonce", "workflow_version", "action_version", "runner"})
+        self.assertEqual(claim["body"]["workflow_version"], 1)
+        self.assertEqual(claim["body"]["runner"], {"os": "Linux", "arch": platform.machine()})
+
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+            self.assertTrue(all(n == "." or n.startswith("./") for n in names), names)
+            self.assertFalse([n for n in names if n == "./.git" or n.startswith("./.git/")])
+            self.assertFalse([n for n in names if n.endswith("build.env") or n.endswith("command.sh")])
+            manifest = json.load(tar.extractfile("./.dpanel-build.json"))
+            self.assertEqual(manifest, self.claim(steps)["manifest"])
+            self.assertEqual(tar.extractfile("./app/dist/greeting.txt").read(), b"hello")
+            facts = tar.extractfile("./app/dist/facts.txt").read().decode()
+            self.assertEqual(facts, f"alice {APP_PATH}/app /home/alice {ARCH} token")
+            member = tar.getmember("./app/index.txt")
+            self.assertEqual(member.mode & 0o777, 0o644)
+            self.assertEqual((member.uid, member.gid), (0, 0))
+            self.assertTrue(tar.getmember("./app/dist/link.txt").issym())
+
+        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "success",
+                                              "DPANEL_ARTIFACT_ID": "15596759168",
+                                              "DPANEL_ARTIFACT_DIGEST": "0c" * 32})
+        self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
+        result = self.requests("/result")[0]["body"]
+        with open(archive, "rb") as handle:
+            data = handle.read()
+        self.assertEqual(result, {
+            "status": "succeeded", "commit": self.commit,
+            "archive": {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)},
+            "artifact": {"id": 15596759168, "name": f"dpanel-build-{BUILD_ID}", "digest": "sha256:" + "0c" * 32},
+        })
+        self.assertEqual(self.outputs()["status"], "succeeded")
+
+        events = [r["body"] for r in self.requests("/events")]
+        phases = [e["phase"] for e in events if e["type"] == "phase"]
+        self.assertEqual(phases, ["checkout", "setup", "build", "pack", "upload"])
+        steps_seen = [(e["step_index"], e["step_name"], e["status"]) for e in events if e["type"] == "step"]
+        self.assertEqual(steps_seen, [(0, "Facts", "started"), (0, "Facts", "succeeded"),
+                                      (1, "Print", "started"), (1, "Print", "succeeded")])
+        # The background heartbeat ran (heartbeat_seconds 5, the build takes longer).
+        self.assertTrue([e for e in events if e["type"] == "heartbeat"])
+        # No secret ever left the runner, and the state folder is gone.
+        for entry in self.requests():
+            self.assertNotIn(SECRET, entry["raw"])
+            self.assertNotIn("ghs_testtoken", entry["raw"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "state")))
+
+    def test_failed_step_reports_masked_tail(self):
+        steps = [{"name": "Install", "commands": ["true"]},
+                 {"name": "Compile", "commands": ['for i in $(seq 1 80); do echo "line $i"; done; '
+                                                  'echo "token=$API_KEY"; exit 3', "echo never"]}]
+        port = self.start(self.claim(steps))
+        env = self.env(port)
+        prepared = self.run_script("prepare", env)
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertIn('Build step "Compile" failed (exit code 3)', prepared.stdout)
+        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        self.assertNotEqual(reported.returncode, 0)
+        result = self.requests("/result")[0]["body"]
+        self.assertEqual(result["status"], "failed")
+        failure = result["failure"]
+        self.assertEqual((failure["step_index"], failure["step_name"], failure["exit_code"]), (1, "Compile", 3))
+        lines = failure["log_tail"].split("\n")
+        self.assertEqual(len(lines), 50)
+        self.assertEqual(lines[-1], "token=***")
+        self.assertNotIn(SECRET, json.dumps(self.requests()))
+        events = [r["body"] for r in self.requests("/events") if r["body"]["type"] == "step"]
+        self.assertIn({"type": "step", "step_index": 1, "step_name": "Compile", "status": "failed",
+                       "at": events[-1]["at"]}, events)
+
+    def test_log_tail_off_when_dpanel_says_so(self):
+        port = self.start(self.claim([{"name": "Fail", "commands": ["echo boom; exit 1"]}], report_log_tail=False))
+        env = self.env(port)
+        self.run_script("prepare", env)
+        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        failure = self.requests("/result")[0]["body"]["failure"]
+        self.assertNotIn("log_tail", failure)
+
+    def test_claim_refused(self):
+        port = self.start(self.claim([]), claim_error={"code": 403, "reason": "run_not_allowed",
+                                                       "error": "This run may not claim the build."})
+        env = self.env(port)
+        prepared = self.run_script("prepare", env)
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertIn("dPanel refused the build (HTTP 403): This run may not claim the build. (run_not_allowed)",
+                      prepared.stdout)
+        reported = self.run_script("report", env)
+        self.assertEqual(reported.returncode, 0)
+        self.assertEqual([r["path"] for r in self.requests()], ["/api/v2/builds/claim"])
+
+    def test_native_build_refuses_another_architecture(self):
+        claim = self.claim([{"name": "Build", "commands": ["true"]}], target={"arch": OTHER_ARCH})
+        claim["manifest"]["target"]["arch"] = OTHER_ARCH
+        port = self.start(claim)
+        env = self.env(port)
+        prepared = self.run_script("prepare", env)
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertIn(f"but the build targets {OTHER_ARCH}", prepared.stdout)
+        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        failure = self.requests("/result")[0]["body"]["failure"]
+        self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "setup"))
+
+    def test_cancel_stops_without_upload(self):
+        port = self.start(self.claim([{"name": "Build", "commands": ["true"]}]), cancel_events=True)
+        env = self.env(port)
+        prepared = self.run_script("prepare", env)
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertIn("dPanel stopped this build", prepared.stdout)
+        self.assertNotIn("archive-path", self.outputs())
+        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        self.assertEqual(self.requests("/result"), [])
+
+    def test_link_leaving_the_application_is_refused(self):
+        port = self.start(self.claim([{"name": "Build", "commands": ["ln -s /etc/passwd leak"]}]))
+        env = self.env(port)
+        prepared = self.run_script("prepare", env)
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertIn("points outside the application folder", prepared.stdout)
+        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        failure = self.requests("/result")[0]["body"]["failure"]
+        self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "pack"))
+
+    def test_upload_failure_is_reported(self):
+        port = self.start(self.claim([]))
+        env = self.env(port)
+        self.assertEqual(self.run_script("prepare", env).returncode, 0)
+        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "failure"})
+        self.assertNotEqual(reported.returncode, 0)
+        failure = self.requests("/result")[0]["body"]["failure"]
+        self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "upload"))
+
+    def test_inputs_are_checked_before_any_call(self):
+        port = self.start(self.claim([]))
+        cases = [
+            ({"DPANEL_BUILD_NONCE": "short"}, "nonce input"),
+            ({"DPANEL_BUILD_ID": "rb_../../x"}, "build input"),
+            ({"DPANEL_BUILD_COMMIT": "main"}, "full 40-character"),
+            ({"DPANEL_URL": "http://dpanel.example.com"}, "https://"),
+        ]
+        for extra, message in cases:
+            with self.subTest(extra=extra):
+                prepared = self.run_script("prepare", self.env(port, **extra))
+                self.assertNotEqual(prepared.returncode, 0)
+                self.assertIn(message, prepared.stdout)
+        self.assertEqual(self.requests(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

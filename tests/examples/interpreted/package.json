@@ -1,0 +1,5 @@
+{
+  "name": "dpanel-build-test-interpreted",
+  "private": true,
+  "scripts": { "build": "node build.js" }
+}

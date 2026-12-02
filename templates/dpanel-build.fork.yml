@@ -1,0 +1,51 @@
+# Managed by dPanel. Version 1.
+# dPanel starts this workflow when you deploy an application that builds on
+# GitHub Actions. It holds no secret: it proves itself to dPanel with
+# GitHub's OIDC token. Edit with care: dPanel needs the inputs, the
+# permissions and the action below.
+name: dPanel build
+run-name: dPanel build ${{ inputs.build }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: dPanel build ID (set by dPanel)
+        required: true
+        type: string
+      commit:
+        description: Commit to build (set by dPanel)
+        required: true
+        type: string
+      nonce:
+        description: One-time value (set by dPanel)
+        required: true
+        type: string
+      runner:
+        description: Runner labels as a JSON list (set by dPanel)
+        required: true
+        type: string
+        default: '["ubuntu-24.04"]'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: dpanel-build-${{ inputs.build }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    # environment: __DPANEL_BUILD_ENVIRONMENT__   (dPanel adds this line only when the application names a GitHub environment)
+    timeout-minutes: 120
+    steps:
+      # Your organisation's own copy of dPanel-ID/build-action, pinned to its full commit SHA.
+      - uses: __DPANEL_BUILD_ACTION_REPOSITORY__@__DPANEL_BUILD_ACTION_SHA__
+        with:
+          build: ${{ inputs.build }}
+          commit: ${{ inputs.commit }}
+          nonce: ${{ inputs.nonce }}
+          workflow-version: "1"
+          dpanel-url: https://pawon.devetek.app
