@@ -1,8 +1,9 @@
 # Tests the action on every pull request: the script's unit tests against a
-# mock dPanel, then the real action (uses: ./) building three example
-# definitions on amd64 and arm64, checked the way a server checks a build.
-# Only GitHub's own upload-artifact runs here (inside the action); checkout
-# is plain git.
+# mock dPanel and a mock of GitHub's release asset upload, then the real
+# action (uses: ./) building four example definitions on amd64 and arm64.
+# Each job makes its own draft release, lets the action upload the build
+# there, checks it the way a server would, and deletes that release again.
+# No other action runs here; checkout is plain git.
 name: self-test
 
 on:
@@ -54,9 +55,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:
-      contents: read
+      # contents: write creates and deletes this job's own draft release and
+      # lets the action upload to it, as dPanel's workflow does.
+      contents: write
       id-token: write
-      actions: read
     steps:
       - name: Check out
         env:
@@ -71,13 +73,31 @@ jobs:
           git init -q .
           for i in 1 2 3; do git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$SHA" && break; [ "$i" = 3 ] && exit 1; sleep $((i * 10)); done
           git checkout -q FETCH_HEAD
+      - name: Create this job's draft release (dPanel does this in production)
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          NAME: dpanel-build-selftest-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.case }}-${{ matrix.runner }}
+        run: |
+          jq -n --arg name "$NAME" --arg sha "$SHA" \
+            '{tag_name: $name, name: $name, draft: true, target_commitish: $sha,
+              body: "Temporary draft made by the build-action self-test; deleted at the end of the job."}' > "$RUNNER_TEMP/release.json"
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" --data-binary @"$RUNNER_TEMP/release.json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases" -o "$RUNNER_TEMP/release-answer.json"
+          id=$(jq -r '.id' "$RUNNER_TEMP/release-answer.json")
+          test "$(jq -r '.draft' "$RUNNER_TEMP/release-answer.json")" = true
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "draft release $NAME: $id"
       - name: Start the mock dPanel
         id: mock
         env:
           CASE: ${{ matrix.case }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
         run: |
-          python3 tests/e2e_case.py "$CASE" "$SHA" "$RUNNER_TEMP/case.json" >> "$GITHUB_OUTPUT"
+          python3 tests/e2e_case.py "$CASE" "$SHA" "$RUNNER_TEMP/case.json" "$RELEASE_ID" "$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
           echo "commit=$SHA" >> "$GITHUB_OUTPUT"
           nohup python3 tests/mock_dpanel.py --any-token --port 8765 \
             --case "$RUNNER_TEMP/case.json" --record "$RUNNER_TEMP/requests.jsonl" > "$RUNNER_TEMP/mock.log" 2>&1 &
@@ -89,22 +109,37 @@ jobs:
           build: ${{ steps.mock.outputs.BUILD_ID }}
           commit: ${{ steps.mock.outputs.commit }}
           nonce: ${{ steps.mock.outputs.NONCE }}
-          workflow-version: "1"
+          workflow-version: "2"
           dpanel-url: http://127.0.0.1:8765
       - name: Check the build as a server would
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ steps.build.outputs.artifact-id }}
+          OUTPUT_ID: ${{ steps.build.outputs.output-id }}
           CASE: ${{ matrix.case }}
           STATUS: ${{ steps.build.outputs.status }}
         run: |
           test "$STATUS" = succeeded
-          # The artifact can take a few seconds to show in the API after upload.
-          curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 -H "Authorization: Bearer $GH_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28" \
-            -o "$RUNNER_TEMP/artifact.zip" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip"
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$OUTPUT_ID"
+          curl -fsS --retry 4 --retry-all-errors --retry-delay 5 -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o "$RUNNER_TEMP/asset.json" "$api"
+          # As a server downloads it: the asset itself, following GitHub's
+          # redirect to its storage host (curl drops the token there).
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o "$RUNNER_TEMP/build.tar.gz" -w 'download: %{http_code} from %{url_effective}\n' "$api" | sed 's/?.*//'
           python3 tests/e2e_verify.py "$RUNNER_TEMP/case.json" "$RUNNER_TEMP/requests.jsonl" \
-            "$RUNNER_TEMP/artifact.zip" "$CASE"
+            "$RUNNER_TEMP/build.tar.gz" "$CASE" "$RUNNER_TEMP/asset.json"
+      - name: Delete this job's draft release
+        if: always() && steps.release.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        run: |
+          # Only the draft this job created, by its ID.
+          curl -fsS -X DELETE -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          echo "deleted draft release $RELEASE_ID"
       - name: Mock dPanel log
         if: failure()
         run: |

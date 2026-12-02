@@ -2,7 +2,10 @@
 """Writes the mock dPanel's case for one self-test build: the claim answer
 dPanel would send for the example in tests/examples/<case>.
 
-  e2e_case.py <interpreted|static|jvm> <commit> <out.json>
+  e2e_case.py <case> <commit> <out.json> <release ID> <owner/repo>
+
+The release is the draft release the self-test job created for this build;
+the claim's output points at it, as dPanel's would.
 
 The definitions below are test cases only (see tests/examples/README.md);
 the action knows nothing about them.
@@ -72,7 +75,7 @@ CASES = {
 }
 
 
-def main(case, commit, out):
+def main(case, commit, out, release_id, repository):
     spec = CASES[case]
     target = {"os": "linux", "arch": ARCH, "arch_uname": platform.machine(), "libc": "glibc",
               "libc_version": "unknown", "distro": spec["distro"], "distro_version": spec["distro_version"],
@@ -92,13 +95,18 @@ def main(case, commit, out):
         {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions"},
     ]
     variables = [{**v, "mask": True} for v in own] + [{**v, "mask": False} for v in facts]
+    asset = f"linux-{ARCH}-glibc-{spec['distro']}-{spec['distro_version']}.tar.gz"
     claim = {
         "build_id": BUILD_ID, "application_id": "9001", "commit": commit, "ref": "refs/heads/main",
         "target": target, "strategy": "native", "image": spec["image"],
         "path": "/home/selftest/apps/example", "user": "selftest", "workdir": f"tests/examples/{case}",
         "steps": spec["steps"], "variables": variables, "runtimes": spec["runtimes"], "mise": MISE,
-        "artifact": {"name": f"dpanel-build-{BUILD_ID}-{case}-{ARCH}", "file": "dpanel-build.tar.gz",
-                     "retention_days": 1, "max_bytes": 1073741824},
+        "output": {
+            "provider": "github_release", "container_id": release_id,
+            "container_name": f"dpanel-build-selftest-{case}-{ARCH}", "name": asset,
+            "upload_url": f"https://uploads.github.com/repos/{repository}/releases/{release_id}/assets?name={asset}",
+            "content_type": "application/gzip", "max_bytes": 1073741824,
+        },
         "manifest": {"version": 1, "application_id": "9001", "build_id": BUILD_ID, "commit": commit,
                      "target": {k: target[k] for k in ("os", "arch", "libc", "distro", "distro_version")}},
         "heartbeat_seconds": 30,
@@ -110,4 +118,4 @@ def main(case, commit, out):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    main(*sys.argv[1:6])

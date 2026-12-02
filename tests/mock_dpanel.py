@@ -9,7 +9,10 @@ It answers the three runner calls of the API contract
   POST /api/v2/builds/{id}/result
 
 and, for tests that run outside GitHub Actions, a fake OIDC token endpoint
-(GET /oidc?audience=...) standing in for ACTIONS_ID_TOKEN_REQUEST_URL.
+(GET /oidc?audience=...) standing in for ACTIONS_ID_TOKEN_REQUEST_URL, and
+GitHub's release asset upload (POST /repos/{owner}/{repo}/releases/{id}/assets
+?name=...). Any other GitHub path answers 404 and is recorded, so a test can
+check the action touched nothing else.
 
 Every request is appended to a JSON-lines record file, so a test can check
 what the action sent. The mock checks the request shapes of the contract and
@@ -19,6 +22,7 @@ answers 400 when they are wrong. Standard library only.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -40,7 +44,9 @@ class Mock:
     case keys: claim (the claim answer's data), nonce, claim_error
     ({"code", "reason", "error"}), claim_first (answers given, in order, to
     the first claims: {"code", "reason", "retry_after"}), cancel_events
-    (bool), result_error ({"code", "reason"}).
+    (bool), result_error ({"code", "reason"}); for the upload: upload_first
+    (statuses answered, in order, to the first uploads), upload_code (then,
+    default 201), upload_digest ("wrong" to answer another digest).
     """
 
     def __init__(self, case, record, any_token=False):
@@ -89,6 +95,8 @@ def make_handler(mock):
 
         def do_GET(self):
             url = urlsplit(self.path)
+            if url.path.startswith("/repos/"):
+                return self.do_GET_github(url)
             if url.path != "/oidc":
                 return self.fail(404, "not_found", "Not found.")
             audience = parse_qs(url.query).get("audience", [""])[0]
@@ -100,6 +108,8 @@ def make_handler(mock):
 
         def do_POST(self):
             url = urlsplit(self.path)
+            if url.path.startswith("/repos/"):
+                return self.upload(url)
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length else b""
             auth = self.headers.get("Authorization", "")
@@ -127,6 +137,44 @@ def make_handler(mock):
             if match.group(2) == "events":
                 return self.event(body, case, build_id)
             return self.result(body, case, build_id)
+
+        def upload(self, url):
+            """GitHub's release asset upload, as uploads.github.com answers it."""
+            length = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(length) if length else b""
+            name = parse_qs(url.query).get("name", [""])[0]
+            entry = {"kind": "upload", "path": url.path, "name": name,
+                     "auth": self.headers.get("Authorization", ""),
+                     "content_type": self.headers.get("Content-Type", ""),
+                     "content_length": length, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            mock.log(entry)
+            case = mock.case
+            output = case["claim"]["output"]
+            expected = f"/repos/acme/shop/releases/{output['container_id']}/assets"
+            if url.path != expected or name != output["name"]:
+                return self.fail(404, "not_found", "Not Found")
+            with mock.lock:
+                first = case.get("upload_first") or []
+                code = first.pop(0) if first else case.get("upload_code", 201)
+            if code != 201:
+                messages = {422: "Validation Failed", 503: "Service Unavailable", 403: "Resource not accessible by integration"}
+                return self.answer(code, {"message": messages.get(code, "Error")})
+            digest = "sha256:" + ("0" * 64 if case.get("upload_digest") == "wrong" else entry["sha256"])
+            self.answer(201, {"id": 98765432, "name": name, "state": "uploaded", "size": len(data),
+                              "digest": digest, "content_type": entry["content_type"],
+                              "uploader": {"login": "github-actions[bot]"}})
+
+        def do_GET_github(self, url):
+            mock.log({"kind": "github_other", "method": "GET", "path": url.path})
+            return self.fail(404, "not_found", "Not Found")
+
+        def do_PATCH(self):
+            mock.log({"kind": "github_other", "method": "PATCH", "path": self.path})
+            return self.fail(404, "not_found", "Not Found")
+
+        def do_DELETE(self):
+            mock.log({"kind": "github_other", "method": "DELETE", "path": self.path})
+            return self.fail(404, "not_found", "Not Found")
 
         def claim(self, body, case):
             if set(body) != CLAIM_KEYS or not isinstance(body["workflow_version"], int) \
@@ -165,10 +213,10 @@ def make_handler(mock):
             status = body.get("status")
             ok = status in ("succeeded", "failed") and re.fullmatch(r"[0-9a-f]{40}", str(body.get("commit")))
             if status == "succeeded":
-                archive, artifact = body.get("archive") or {}, body.get("artifact") or {}
+                archive, output = body.get("archive") or {}, body.get("output") or {}
                 ok = ok and re.fullmatch(r"[0-9a-f]{64}", str(archive.get("sha256"))) \
-                    and isinstance(archive.get("size_bytes"), int) and isinstance(artifact.get("id"), int) \
-                    and isinstance(artifact.get("name"), str)
+                    and isinstance(archive.get("size_bytes"), int) and isinstance(output.get("id"), int) \
+                    and set(body) == {"status", "commit", "archive", "output"}
             elif status == "failed":
                 failure = body.get("failure") or {}
                 ok = ok and isinstance(failure.get("step_index"), int) and isinstance(failure.get("step_name"), str) \

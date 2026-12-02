@@ -2,7 +2,7 @@
 # dPanel build: runs one dPanel application build on a GitHub Actions runner
 # and hands the result to dPanel.
 #
-#   dpanel-build.sh prepare    claim the build, build it, pack it
+#   dpanel-build.sh prepare    claim the build, build it, pack it, upload it
 #   dpanel-build.sh report     tell dPanel how the build ended
 #   dpanel-build.sh heartbeat  (internal) tell dPanel the build is alive
 #
@@ -19,9 +19,8 @@
 #
 # Inputs come from the environment (see action.yml):
 #   DPANEL_URL, DPANEL_BUILD_ID, DPANEL_BUILD_NONCE, DPANEL_BUILD_COMMIT,
-#   DPANEL_WORKFLOW_VERSION, DPANEL_GITHUB_TOKEN;
-#   for "report": DPANEL_UPLOAD_OUTCOME, DPANEL_ARTIFACT_ID,
-#   DPANEL_ARTIFACT_DIGEST.
+#   DPANEL_WORKFLOW_VERSION, DPANEL_GITHUB_TOKEN (the job's GITHUB_TOKEN:
+#   checkout, and the upload of the build to dPanel's draft release).
 # Nothing secret is ever put on a command line or printed.
 #
 # API contract: dPanel backend docs/applications/github-actions-build-api.md.
@@ -238,7 +237,8 @@ client_claim() {
 #  variables: [{key, value, mask}],
 #  runtimes: [{name, version, tool, plugin: null|{url, ref}, os_packages: {manager, packages}, settings}],
 #  mise: null|{version, sha256: {amd64, arm64}, env},
-#  artifact: {name, file, retention_days, max_bytes}, manifest,
+#  output: {provider, container_id, container_name, name, upload_url, content_type, max_bytes},
+#  manifest,
 #  report_log_tail, heartbeat_seconds, deadline}
 normalize_claim() {
   jq -e '
@@ -275,11 +275,11 @@ normalize_claim() {
         mise: (if ($a.mise | type) == "object"
                then {version: ($a.mise.version | str), sha256: ($a.mise.sha256 // {}), env: ($a.mise.env // {})}
                else null end),
-        artifact: {
-          name: ($a.artifact.name // ("dpanel-build-" + ($a.build_id | str))),
-          file: ($a.artifact.file // "dpanel-build.tar.gz"),
-          retention_days: ($a.artifact.retention_days // 3),
-          max_bytes: ($a.artifact.max_bytes // 1073741824)
+        output: {
+          provider: ($a.output.provider | str), container_id: ($a.output.container_id | str),
+          container_name: ($a.output.container_name | str), name: ($a.output.name | str),
+          upload_url: ($a.output.upload_url | str), content_type: ($a.output.content_type // "application/gzip" | str),
+          max_bytes: ($a.output.max_bytes // 1073741824)
         },
         manifest: $a.manifest,
         report_log_tail: (if $a.report_log_tail == false then false else true end),
@@ -379,11 +379,7 @@ validate_spec() {
   jq -e '.variables | all(.[]; .key | test("^[A-Za-z_][A-Za-z0-9_]*$"))' "$s" >/dev/null ||
     die "A build variable has a name that is not valid."
   validate_runtimes
-  jq -e '.artifact.name | test("^[A-Za-z0-9._-]{1,200}$")' "$s" >/dev/null || die "dPanel's artifact name is not valid."
-  jq -e '.artifact.file | test("^[A-Za-z0-9._-]{1,200}$")' "$s" >/dev/null || die "dPanel's archive file name is not valid."
-  jq -e '.artifact.retention_days | type == "number" and . >= 1 and . <= 90' "$s" >/dev/null ||
-    die "dPanel's artifact retention must be 1 to 90 days."
-  jq -e '.artifact.max_bytes | type == "number" and . > 0' "$s" >/dev/null || die "dPanel's archive size limit is not valid."
+  validate_output
   # The manifest is written verbatim; it must name this build.
   jq -e '(.manifest | type == "object")
          and ((.manifest.build_id | tostring) == .build_id)
@@ -391,6 +387,37 @@ validate_spec() {
          and ((.manifest.commit | tostring | ascii_downcase) == .commit)
          and (.manifest.target | type == "object")' "$s" >/dev/null ||
     die "dPanel's manifest does not name this build, application and commit."
+}
+
+# The only place the build goes: one asset of the draft release dPanel made
+# for this build, in this repository (contract §1.3 "output", §3.1). The
+# upload URL must name exactly that release and asset, on GitHub's upload
+# host (plain HTTP only on this machine, for the action's own tests).
+validate_output() {
+  local s="$STATE/spec.json" url prefix repo rest
+  [[ "$(spec .output.provider)" == github_release ]] ||
+    die "dPanel's build asks for the output provider \"$(spec .output.provider)\", which this action does not know. Update the action, or build on the server."
+  jq -e '.output | (.container_id | test("^[0-9]{1,20}$")) and (.container_name | test("^dpanel-build-[A-Za-z0-9._-]{1,120}$"))
+                   and (.name | test("^[A-Za-z0-9._-]{1,200}\\.tar\\.gz$"))
+                   and (.content_type | test("^[a-z0-9.+-]+/[a-z0-9.+-]+$"))
+                   and (.max_bytes | type == "number" and . > 0)' "$s" >/dev/null ||
+    die "dPanel's output (draft release, asset name, type or size limit) is not valid."
+  url=$(spec .output.upload_url)
+  repo="${GITHUB_REPOSITORY:-}"
+  case "${GITHUB_SERVER_URL:-https://github.com}" in
+    https://github.com) prefix="https://uploads.github.com" ;;
+    https://*) prefix="${GITHUB_SERVER_URL%/}/api/uploads" ;;
+    *) prefix="" ;;
+  esac
+  # The path and query must be exactly this repository's release and asset.
+  rest="/repos/$repo/releases/$(spec .output.container_id)/assets?name=$(spec .output.name)"
+  if [[ -n "$prefix" && "${url,,}" == "${prefix,,}${rest,,}" ]]; then
+    return 0
+  fi
+  if [[ "$url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/.*)$ && "${BASH_REMATCH[3],,}" == "${rest,,}" ]]; then
+    return 0
+  fi
+  die "dPanel's upload URL is not the draft release $(spec .output.container_name) of ${repo}; nothing is uploaded."
 }
 
 # Refuses runtimes the action cannot install exactly like the server.
@@ -774,7 +801,7 @@ write_build_variables() {
 # the exit code and the last lines of its output with every masked value
 # replaced by ***.
 record_failure() {
-  local index=$1 name=$2 exit_code=$3 log_file=${4:-} tail_text=""
+  local index=$1 name=$2 exit_code=$3 log_file=${4:-} tail_text=${5:-}
   if [[ -n "$log_file" && -f "$log_file" ]]; then
     tail_text=$(tail -n "$LOG_TAIL_LINES" "$log_file" | jq -R -s -r \
       --slurpfile secrets "$STATE/private/secrets.json" --argjson max "$LOG_TAIL_MAX_BYTES" '
@@ -888,7 +915,7 @@ package() {
   jq '.manifest' "$STATE/spec.json" >"$src/$MANIFEST_NAME"
   chmod 644 "$src/$MANIFEST_NAME"
   mkdir -p "$out"
-  archive="$out/$(spec .artifact.file)"
+  archive="$out/$(spec .output.name)"
   rm -f "$archive"
   # The whole working tree without .git, paths relative to the application
   # folder, no owners, hard links stored as files (iac-modules prebuilt.yml).
@@ -896,17 +923,77 @@ package() {
     --sort=name --numeric-owner --owner=0 --group=0 --hard-dereference \
     --anchored --exclude=./.git . || die "Could not pack the build."
   size=$(stat -c %s "$archive")
-  max=$(spec '.artifact.max_bytes | floor')
+  max=$(spec '.output.max_bytes | floor')
   ((size <= max)) || die "The build is $size bytes; the limit is $max bytes."
   sha=$(sha256sum "$archive" | cut -d' ' -f1)
-  jq -n --arg sha "$sha" --argjson size "$size" --arg name "$(spec .artifact.name)" --arg commit "$head" \
-    '{sha256: $sha, size_bytes: $size, artifact_name: $name, commit: $commit}' >"$STATE/package.json"
+  jq -n --arg sha "$sha" --argjson size "$size" --arg archive "$archive" --arg commit "$head" \
+    '{sha256: $sha, size_bytes: $size, archive: $archive, commit: $commit}' >"$STATE/package.json"
   set_output archive-path "$archive"
-  set_output artifact-name "$(spec .artifact.name)"
-  set_output retention-days "$(spec '.artifact.retention_days | floor')"
   set_output sha256 "$sha"
   set_output size "$size"
   log "packed the $(spec .target.os)/$(spec .target.arch) build: $size bytes, sha256 $sha"
+}
+
+# upload_failed <code> <HTTP status> <sentence>: fails the build at the
+# upload (step index -1) with a stable error code and GitHub's status.
+upload_failed() {
+  local message="$1: $3 (GitHub answered HTTP $2)."
+  record_failure -1 upload 1 "" "$message"
+  set_output error-code "$1"
+  die "$message"
+}
+
+# Uploads the archive with one POST to the upload URL dPanel gave, with the
+# job's GITHUB_TOKEN (contents: write). Never creates, edits or deletes a
+# release or another asset. Retries network errors, 5xx and 429; a 422
+# means an asset of that name exists (another run uploaded it).
+upload_output() {
+  local archive url answer headers hdr code=000 waited=0 delay sha size id
+  archive=$(jq -r .archive "$STATE/package.json")
+  sha=$(jq -r .sha256 "$STATE/package.json")
+  size=$(jq -r .size_bytes "$STATE/package.json")
+  url=$(spec .output.upload_url)
+  [[ -n "${DPANEL_GITHUB_TOKEN:-}" ]] ||
+    upload_failed release_asset_upload_failed 0 "There is no GitHub token to upload the build with"
+  answer="$STATE/tmp/upload-answer.json"
+  headers="$STATE/tmp/upload-headers"
+  log "uploading $(spec .output.name) to the draft release $(spec .output.container_name)"
+  while :; do
+    hdr=$(mktemp "$STATE/tmp/upload-hdr.XXXXXX")
+    printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28\nContent-Type: %s\nUser-Agent: dpanel-build-action/%s\n' \
+      "$DPANEL_GITHUB_TOKEN" "$(spec .output.content_type)" "$DPANEL_BUILD_ACTION_VERSION" >"$hdr"
+    # -T streams the file (never read into memory) and sets Content-Length.
+    code=$(curl -sS -o "$answer" -D "$headers" -w '%{http_code}' --max-time 3600 -X POST -H @"$hdr" \
+      -T "$archive" "$url" 2>/dev/null) || code=000
+    rm -f "$hdr"
+    case "$code" in
+      000 | 5??) delay=$((waited < 10 ? 5 : 20)) ;;
+      429)
+        delay=$(tr -d '\r' <"$headers" | awk -F': *' 'tolower($1) == "retry-after" && $2 ~ /^[0-9]+$/ {print $2; exit}')
+        delay=${delay:-15}
+        ((delay > 60)) && delay=60
+        ;;
+      *) break ;;
+    esac
+    ((waited + delay > ${DPANEL_RETRY_SECONDS:-120})) && break
+    log "the upload answered HTTP $code; trying again in ${delay}s"
+    sleep "$delay"
+    waited=$((waited + delay))
+  done
+  case "$code" in
+    200 | 201) ;;
+    422) upload_failed release_asset_upload_failed 422 "An asset named $(spec .output.name) is already in the draft release (another run uploaded it)" ;;
+    *) upload_failed release_asset_upload_failed "$code" "Could not upload the build to the draft release $(spec .output.container_name): $(one_line "$(jq -r '(.message // empty) | strings' "$answer" 2>/dev/null || true)")" ;;
+  esac
+  id=$(jq -r '(.id // empty) | numbers' "$answer" 2>/dev/null || true)
+  [[ "$id" =~ ^[0-9]+$ ]] || upload_failed release_asset_upload_failed "$code" "GitHub's answer to the upload has no asset ID"
+  # GitHub must have stored exactly this archive.
+  jq -e --argjson size "$size" --arg digest "sha256:$sha" \
+    '.size == $size and (.state // "uploaded") == "uploaded" and ((.digest // $digest) == $digest)' "$answer" >/dev/null ||
+    upload_failed release_asset_mismatch "$code" "GitHub stored something else than the build (size, state or SHA-256 differs)"
+  printf '%s\n' "$id" >"$STATE/uploaded"
+  set_output output-id "$id"
+  log "uploaded the build: asset $id, $size bytes, sha256 $sha"
 }
 
 # ---------------------------------------------------------------- commands
@@ -977,6 +1064,7 @@ cmd_prepare() {
   package
   set_where upload
   send_event event_phase upload
+  upload_output
   : >"$STATE/prepared"
 }
 
@@ -1000,16 +1088,13 @@ cmd_report() {
   local body="$STATE/tmp/result.json" status code allow_tail
   allow_tail=$(cat "$STATE/report_log_tail" 2>/dev/null || echo true)
   [[ "$allow_tail" == false ]] || allow_tail=true
-  if [[ -e "$STATE/prepared" && "${DPANEL_UPLOAD_OUTCOME:-}" == success && "${DPANEL_ARTIFACT_ID:-}" =~ ^[0-9]+$ ]]; then
+  if [[ -e "$STATE/prepared" && -s "$STATE/uploaded" ]]; then
     status=succeeded
-    jq -n --slurpfile pkg "$STATE/package.json" \
-      --argjson artifact_id "$DPANEL_ARTIFACT_ID" --arg digest "${DPANEL_ARTIFACT_DIGEST:-}" '
+    jq -n --slurpfile pkg "$STATE/package.json" --argjson output_id "$(cat "$STATE/uploaded")" '
       $pkg[0] as $p
       | {status: "succeeded", commit: $p.commit,
          archive: {sha256: $p.sha256, size_bytes: $p.size_bytes},
-         artifact: ({id: $artifact_id, name: $p.artifact_name}
-                    + (if $digest == "" then {} elif ($digest | startswith("sha256:")) then {digest: $digest}
-                       else {digest: ("sha256:" + $digest)} end))}' >"$body"
+         output: {id: $output_id}}' >"$body"
   else
     status=failed
     if [[ ! -s "$STATE/failure.json" ]]; then
@@ -1035,16 +1120,15 @@ cmd_report() {
   fi
   set_output status "$status"
   if [[ "$status" == succeeded ]]; then
-    set_output artifact-id "$DPANEL_ARTIFACT_ID"
-    set_output artifact-digest "${DPANEL_ARTIFACT_DIGEST:-}"
+    set_output output-id "$(cat "$STATE/uploaded")"
     set_output sha256 "$(jq -r .sha256 "$STATE/package.json")"
     set_output size "$(jq -r .size_bytes "$STATE/package.json")"
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       {
         printf '### dPanel build %s\n\n' "$DPANEL_BUILD_ID"
         # shellcheck disable=SC2016 # literal backticks (Markdown)
-        printf -- '- Size: %s bytes\n- SHA-256: `%s`\n- Artifact: %s\n' \
-          "$(jq -r .size_bytes "$STATE/package.json")" "$(jq -r .sha256 "$STATE/package.json")" "$DPANEL_ARTIFACT_ID"
+        printf -- '- Size: %s bytes\n- SHA-256: `%s`\n- Release asset: %s\n' \
+          "$(jq -r .size_bytes "$STATE/package.json")" "$(jq -r .sha256 "$STATE/package.json")" "$(cat "$STATE/uploaded")"
       } >>"$GITHUB_STEP_SUMMARY"
     fi
   fi

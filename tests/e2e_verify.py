@@ -2,10 +2,13 @@
 """Checks one self-test build end to end: what the action reported to the
 mock dPanel, and the artifact GitHub stores, exactly as a server would get it.
 
-  e2e_verify.py <case.json> <requests.jsonl> <artifact.zip> <interpreted|static|jvm>
+  e2e_verify.py <case.json> <requests.jsonl> <archive.tar.gz> <case> <asset.json>
 
-- the result is "succeeded" with the archive's SHA-256 and size;
-- the artifact zip holds exactly one file, whose SHA-256 and size match;
+- the result is "succeeded" with the archive's SHA-256 and size and the
+  asset's ID;
+- GitHub's asset (asset.json, from the API) is in the draft release, named
+  by the target key, uploaded by github-actions[bot], with that digest and
+  size, and the downloaded .tar.gz has them too;
 - the archive has relative paths only, no .git, dPanel's manifest verbatim;
 - every ELF file is 64-bit little-endian for this runner's architecture;
 - no variable value reached dPanel.
@@ -18,7 +21,6 @@ import platform
 import struct
 import sys
 import tarfile
-import zipfile
 
 ELF_MACHINE = {"x86_64": 62, "aarch64": 183}[platform.machine()]
 EXPECTED = {
@@ -29,7 +31,7 @@ EXPECTED = {
 }
 
 
-def main(case_file, record_file, zip_file, case):
+def main(case_file, record_file, archive_file, case, asset_file):
     with open(case_file) as handle:
         claim = json.load(handle)["claim"]
     with open(record_file) as handle:
@@ -44,10 +46,17 @@ def main(case_file, record_file, zip_file, case):
     for value in (v["value"] for v in claim["variables"] if not v["key"].startswith("DPANEL_") and len(v["value"]) >= 8):
         assert all(value not in r["raw"] for r in api), "a build variable value reached dPanel"
 
-    with zipfile.ZipFile(zip_file) as archive_zip:
-        entries = [i for i in archive_zip.infolist() if not i.is_dir()]
-        assert [e.filename for e in entries] == [claim["artifact"]["file"]], entries
-        data = archive_zip.read(entries[0])
+    with open(asset_file) as handle:
+        asset = json.load(handle)
+    assert result["output"]["id"] == asset["id"], (result["output"], asset["id"])
+    assert asset["name"] == claim["output"]["name"], asset["name"]
+    assert asset["state"] == "uploaded", asset["state"]
+    assert asset["uploader"]["login"] == "github-actions[bot]", asset["uploader"]["login"]
+    assert asset["digest"] == "sha256:" + result["archive"]["sha256"], (asset.get("digest"), result["archive"])
+    assert asset["size"] == result["archive"]["size_bytes"], (asset["size"], result["archive"])
+    with open(archive_file, "rb") as handle:
+        data = handle.read()
+    assert data[:2] == b"\x1f\x8b", "the download is not the .tar.gz itself"
     assert hashlib.sha256(data).hexdigest() == result["archive"]["sha256"], "SHA-256 differs"
     assert len(data) == result["archive"]["size_bytes"], "size differs"
 
@@ -76,4 +85,4 @@ def main(case_file, record_file, zip_file, case):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*sys.argv[1:6])
