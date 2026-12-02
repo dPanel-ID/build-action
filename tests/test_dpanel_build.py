@@ -96,6 +96,7 @@ class BuildActionTest(unittest.TestCase):
                 {"key": "GREETING", "value": "hello"},
                 {"key": "API_KEY", "value": SECRET},
                 {"key": "CGO_ENABLED", "value": "0"},
+                {"key": "PEM", "value": "-----BEGIN TEST KEY-----\nbXVsdGktbGluZS1zZWNyZXQ=\n-----END TEST KEY-----"},
                 {"key": "DPANEL_TARGET_ARCH", "value": target["arch"]},
                 {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions"},
             ],
@@ -187,12 +188,7 @@ class BuildActionTest(unittest.TestCase):
             with open(os.environ["DPANEL_TEST_KEEP_ARCHIVE"] + ".commit", "w") as handle:
                 handle.write(self.commit)
 
-        # Masking: every variable value, never dPanel's public target facts.
-        self.assertIn(f"::add-mask::{SECRET}", prepared.stdout)
-        self.assertIn("::add-mask::hello", prepared.stdout)
-        self.assertNotIn(f"::add-mask::{ARCH}\n", prepared.stdout)
-        self.assertNotIn("::add-mask::github_actions", prepared.stdout)
-        self.assertNotIn("::add-mask::0\n", prepared.stdout)
+        self.assert_every_value_masked(prepared.stdout)
 
         claim = self.requests("/claim")[0]
         self.assertTrue(claim["auth_ok"])
@@ -242,6 +238,33 @@ class BuildActionTest(unittest.TestCase):
             self.assertNotIn(SECRET, entry["raw"])
             self.assertNotIn("ghs_testtoken", entry["raw"])
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "state")))
+
+    def assert_every_value_masked(self, stdout):
+        """Every build variable value of 4 characters or more, each line of
+        it, is registered with ::add-mask:: before the first step runs."""
+        lines = stdout.splitlines()
+        first_step = next(i for i, line in enumerate(lines) if line.startswith("::group::"))
+        masks = {line[len("::add-mask::"):] for line in lines[:first_step] if line.startswith("::add-mask::")}
+        expected = set()
+        for variable in self.claim([])["variables"]:
+            for line in variable["value"].split("\n"):
+                if len(line) >= 4:
+                    expected.add(line)
+        self.assertTrue(expected)
+        self.assertLessEqual(expected, masks, f"not masked: {sorted(expected - masks)}")
+        # dPanel's own facts too, and both lines of a multi-line value.
+        self.assertIn(ARCH, masks)
+        self.assertIn("github_actions", masks)
+        self.assertIn("-----BEGIN TEST KEY-----", masks)
+        self.assertIn("bXVsdGktbGluZS1zZWNyZXQ=", masks)
+        # Too short to mask: masking "0" would blank every 0 in the log.
+        self.assertNotIn("0", masks)
+
+    def test_every_value_is_masked_before_any_step(self):
+        port = self.start(self.claim([{"name": "Build", "commands": ["true"]}]))
+        prepared = self.run_script("prepare", self.env(port))
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assert_every_value_masked(prepared.stdout)
 
     def test_failed_step_reports_masked_tail(self):
         steps = [{"name": "Install", "commands": ["true"]},

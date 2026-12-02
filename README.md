@@ -55,11 +55,11 @@ requests never start it.
    (operating system, architecture, C library, distribution) of the server the
    build is for.
 2. **Mask.** Every build variable value is masked in the run log
-   (`::add-mask::`) before anything runs. Not masked: dPanel's own public
-   target facts (`DPANEL_TARGET_*`, `DPANEL_BUILD_*`, such as `linux` or
-   `amd64`) and values shorter than 4 characters (such as `0` or `yes`),
-   because GitHub would then blank out those strings everywhere in the log.
-   Keep real secrets out of build variables shorter than that.
+   (`::add-mask::`, each line of a multi-line value) before anything runs,
+   including dPanel's own `DPANEL_TARGET_*` values (so words such as `linux`
+   or `amd64` show as `***` in the log). Values shorter than 4 characters
+   (such as `0` or `yes`) are not masked, because GitHub would then blank out
+   those strings everywhere in the log; keep real secrets longer than that.
 3. **Check out** the exact commit with plain `git` and the job's own token
    (`contents: read`).
 4. **Build** inside a container of the target distribution (for example
