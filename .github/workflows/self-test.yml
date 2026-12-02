@@ -25,9 +25,15 @@ jobs:
         env:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          TOKEN: ${{ github.token }}
         run: |
+          # Authenticated (anonymous fetches can get 403) and retried; the
+          # token reaches git through its environment.
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           git init -q .
-          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$REPO.git" "$SHA"
+          for i in 1 2 3; do git fetch -q --depth 1 "$GITHUB_SERVER_URL/$REPO.git" "$SHA" && break; [ "$i" = 3 ] && exit 1; sleep $((i * 10)); done
           git checkout -q FETCH_HEAD
       - name: Lint
         run: |
@@ -55,9 +61,15 @@ jobs:
       - name: Check out
         env:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TOKEN: ${{ github.token }}
         run: |
+          # Authenticated (anonymous fetches can get 403) and retried; the
+          # token reaches git through its environment.
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           git init -q .
-          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$SHA"
+          for i in 1 2 3; do git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$SHA" && break; [ "$i" = 3 ] && exit 1; sleep $((i * 10)); done
           git checkout -q FETCH_HEAD
       - name: Start the mock dPanel
         id: mock
