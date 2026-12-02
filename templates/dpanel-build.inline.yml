@@ -101,11 +101,6 @@ jobs:
           # packed.
           readonly CTR_DIR="/.dpanel-build"
           readonly RUNTIME_ROOT="/opt/dpanel/runtimes"
-          # mise, pinned like iac-modules dpanel-runtime (runtime_mise_version and
-          # runtime_mise_sha256).
-          readonly MISE_VERSION="2026.11.6"
-          readonly MISE_SHA256_AMD64="5fb74f80aab81e0a5ca20eb6414cc69b78ae0cab1deaeb521572ed26d8d4a6e3"
-          readonly MISE_SHA256_ARM64="85dc0c3514151f8c950745f9cafaec424dd7f13f379108fb60adb1402394a3c1"
 
           STATE="${DPANEL_STATE_DIR:-${RUNNER_TEMP:-/tmp}/dpanel-build}"
           SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -217,8 +212,10 @@ jobs:
           }
 
           # api_post <path> <body file> <answer file>: prints the HTTP status (000 when
-          # dPanel could not be reached). Retries network errors, 5xx and 429 (after
-          # Retry-After) for up to about two minutes.
+          # dPanel could not be reached). Retries network errors and 5xx with backoff
+          # (a claim that answered 503 bound nothing, so it is sent again too) and 429
+          # (per repository or per client address) after its Retry-After, for up to
+          # about two minutes.
           api_post() {
             local path=$1 body=$2 out=$3 token hdr headers code=000 waited=0 delay
             headers=$(mktemp "$STATE/tmp/api-headers.XXXXXX")
@@ -293,7 +290,9 @@ jobs:
           # {build_id, application_id, commit, strategy, image,
           #  target: {os, arch, arch_uname, libc, libc_version, distro, distro_version, key},
           #  path, user, home, workdir, steps: [{name, commands: [...]}],
-          #  variables: [{key, value}], runtimes: [{name, version}],
+          #  variables: [{key, value}],
+          #  runtimes: [{name, version, tool, plugin: null|{url, ref}, os_packages: {manager, packages}, settings}],
+          #  mise: null|{version, sha256: {amd64, arm64}, env},
           #  artifact: {name, file, retention_days, max_bytes}, manifest,
           #  report_log_tail, heartbeat_seconds, deadline}
           normalize_claim() {
@@ -319,7 +318,15 @@ jobs:
                   workdir: ($a.workdir | str),
                   steps: [($a.steps // [])[] | {name: (.name | str), commands: ((.commands // .cmd // .command) | cmds)}],
                   variables: [($a.variables // [])[] | {key: (.key | str), value: (.value | str)}],
-                  runtimes: [($a.runtimes // [])[] | {name: (.name | str), version: (.version | str)}],
+                  runtimes: [($a.runtimes // [])[] | {
+                    name: (.name | str), version: (.version | str), tool: (if has("tool") then (.tool | str) else (.name | str) end),
+                    plugin: (if (.plugin | type) == "object" then {url: (.plugin.url | str), ref: (.plugin.ref | str)} else null end),
+                    os_packages: {manager: (.os_packages.manager // "apt" | str), packages: (.os_packages.packages // [] | map(tostring))},
+                    settings: (.settings // {})
+                  }],
+                  mise: (if ($a.mise | type) == "object"
+                         then {version: ($a.mise.version | str), sha256: ($a.mise.sha256 // {}), env: ($a.mise.env // {})}
+                         else null end),
                   artifact: {
                     name: ($a.artifact.name // ("dpanel-build-" + ($a.build_id | str))),
                     file: ($a.artifact.file // "dpanel-build.tar.gz"),
@@ -358,20 +365,33 @@ jobs:
               '{type: "step", step_index: $index, step_name: $name[:128], status: $status, at: $at}')"
           }
 
+          # dPanel stopped this build (409 build_not_active: cancelled, timed out, or
+          # superseded by a newer deploy): stop at once, cleanly, and upload nothing.
+          # The job does not fail; the action's upload step is skipped (output
+          # stopped=true) and "report" sends nothing.
+          stop_cleanly() {
+            : >"$STATE/cancelled"
+            set_output stopped true
+            printf '::notice::%s\n' "dPanel stopped this build (cancelled, timed out or replaced by a newer deploy). Nothing is uploaded."
+            exit 0
+          }
+
           # send_event <event function> [args]: a cancel answer stops the build here.
           send_event() {
             if [[ "$("$@" || true)" == cancel ]]; then
-              : >"$STATE/cancelled"
-              die "dPanel stopped this build (it was cancelled, timed out or replaced). Nothing is uploaded."
+              stop_cleanly
             fi
           }
 
-          # client_result <result body file>: prints the HTTP status (contract §1.5).
+          # client_result <result body file>: prints the HTTP status (contract §1.5),
+          # or "stopped" when dPanel answers 409 build_not_active.
           client_result() {
             local answer code
             answer=$(mktemp "$STATE/tmp/result-answer.XXXXXX")
             code=$(api_post "/api/v2/builds/${DPANEL_BUILD_ID}/result" "$1" "$answer")
-            if [[ "$code" != 2?? ]]; then
+            if [[ "$code" == 409 && "$(api_reason "$answer")" == build_not_active ]]; then
+              code=stopped
+            elif [[ "$code" != 2?? ]]; then
               printf '::error::%s\n' "$(escape_data "dPanel did not accept the build result (HTTP $code): $(api_error "$answer")")" >&2
             fi
             rm -f "$answer"
@@ -410,9 +430,7 @@ jobs:
               die "The definition's workdir must be a folder inside the application."
             jq -e '.variables | all(.[]; .key | test("^[A-Za-z_][A-Za-z0-9_]*$"))' "$s" >/dev/null ||
               die "A build variable has a name that is not valid."
-            jq -e '.runtimes | all(.[]; (.name | test("^[A-Za-z0-9][A-Za-z0-9._/:-]*$"))
-                                        and (.version | test("^[A-Za-z0-9][A-Za-z0-9._+-]*$")))' "$s" >/dev/null ||
-              die "A runtime in dPanel's build is not valid."
+            validate_runtimes
             jq -e '.artifact.name | test("^[A-Za-z0-9._-]{1,200}$")' "$s" >/dev/null || die "dPanel's artifact name is not valid."
             jq -e '.artifact.file | test("^[A-Za-z0-9._-]{1,200}$")' "$s" >/dev/null || die "dPanel's archive file name is not valid."
             jq -e '.artifact.retention_days | type == "number" and . >= 1 and . <= 90' "$s" >/dev/null ||
@@ -425,6 +443,34 @@ jobs:
                    and ((.manifest.commit | tostring | ascii_downcase) == .commit)
                    and (.manifest.target | type == "object")' "$s" >/dev/null ||
               die "dPanel's manifest does not name this build, application and commit."
+          }
+
+          # Refuses runtimes the action cannot install exactly like the server.
+          validate_runtimes() {
+            local s="$STATE/spec.json" unknown
+            jq -e '.runtimes | all(.[];
+                (.name | test("^[a-z0-9][a-z0-9._-]*$"))
+                and (.version | test("^[A-Za-z0-9][A-Za-z0-9._+-]*$"))
+                and (.tool == "" or (.tool | test("^[A-Za-z0-9][A-Za-z0-9._/:-]*$")))
+                and (.plugin == null or ((.plugin.url | test("^https://[A-Za-z0-9._/~:-]+$")) and (.plugin.ref | test("^[A-Za-z0-9._/-]+$"))))
+                and (.os_packages.manager == "apt" or (.os_packages.packages | length) == 0)
+                and (.os_packages.packages | all(.[]; test("^[a-z0-9][a-z0-9.+-]*$"))))' "$s" >/dev/null ||
+              die "A runtime in dPanel's build is not valid."
+            unknown=$(jq -r --argjson known "$KNOWN_RUNTIME_SETTINGS" \
+              '[.runtimes[] | .name as $n | (.settings | keys[]) | select(. as $k | $known | index($k) | not) | "\($n).\(.)"] | join(", ")' "$s")
+            [[ -z "$unknown" ]] ||
+              die "dPanel's build asks for runtime settings this action does not know ($unknown). Update the action, or build on the server."
+            jq -e '.runtimes | all(.[]; .settings as $x
+                | (($x.global_packages // []) | type == "array" and all(.[]; type == "string" and test("^[@A-Za-z0-9][A-Za-z0-9@._/^~=<>-]*$")))
+                and (($x.profile // "") | type == "string" and test("^[a-z0-9_-]*$"))
+                and (($x.components // []) | type == "array" and all(.[]; type == "string" and test("^[a-z0-9_-]+$")))
+                and (($x.home // "") | type == "string" and (. == "" or test("^/[A-Za-z0-9._/-]+$"))))' "$s" >/dev/null ||
+              die "A runtime setting in dPanel's build is not valid."
+            if jq -e '[.runtimes[] | select(.tool != "")] | length > 0' "$s" >/dev/null; then
+              jq -e '.mise != null and (.mise.version | test("^[0-9][0-9A-Za-z.+-]*$"))
+                     and (.mise.env | type == "object" and all(keys[]; test("^[A-Za-z_][A-Za-z0-9_]*$")))' "$s" >/dev/null ||
+                die "dPanel's build declares runtimes but no valid mise (version, checksums, environment)."
+            fi
           }
 
           # Registers every build variable value dPanel returned at claim with
@@ -599,11 +645,15 @@ jobs:
             BUILD_UID=$uid
             BUILD_GID=$gid
             # shellcheck disable=SC2016 # expanded by the container's shell
-            croot env DP_USER="$BUILD_USER" DP_UID="$uid" DP_GID="$gid" DP_HOME="$BUILD_HOME" DP_PATH="$(spec .path)" sh -eu -c '
+            croot env DP_USER="$BUILD_USER" DP_UID="$uid" DP_GID="$gid" DP_HOME="$BUILD_HOME" DP_PATH="$(spec .path)" \
+              DP_PACKAGES="$(spec '[.runtimes[].os_packages.packages[]] | unique | join(" ")')" sh -eu -c '
               if command -v apt-get >/dev/null 2>&1; then
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update -qq >/dev/null
-                apt-get install -y -qq --no-install-recommends ca-certificates curl git xz-utils unzip libatomic1 >/dev/null
+                # The OS packages of the runtimes (from dPanel), with the base tools.
+                apt-get install -y -qq --no-install-recommends ca-certificates curl git xz-utils unzip libatomic1 $DP_PACKAGES >/dev/null
+              elif [ -n "$DP_PACKAGES" ]; then
+                echo "The runtimes need apt packages, but the build image has no apt-get." >&2; exit 1
               elif command -v dnf >/dev/null 2>&1; then
                 dnf install -y -q ca-certificates curl git xz unzip shadow-utils >/dev/null
               elif command -v apk >/dev/null 2>&1; then
@@ -632,29 +682,45 @@ jobs:
                 chown "$DP_UID:$DP_GID" "$dir"
                 dir=$(dirname "$dir")
               done
-            ' || die "Could not prepare the build container (base tools and the build user)."
+            ' || die "Could not prepare the build container (base tools, the runtimes' OS packages and the build user)."
             if [[ "$uid" != "$(id -u)" ]]; then
               croot chown -R "$uid:$gid" "$(spec .path)"
             fi
           }
 
-          # Declared runtimes, installed generically with the pinned mise like the
-          # server: system installs, then /opt/dpanel/runtimes/<name>/<version>/bin on
-          # PATH. Nothing here depends on which runtime it is.
+          # Settings of a runtime (the runtime installer's runtime_<name>_<key>
+          # variables, keyed by <key>) that this action applies, each with the meaning
+          # iac-modules dpanel-runtime gives it. Any other key fails the build: the
+          # server would install something this action cannot reproduce.
+          #   global_packages      installed with `npm install --global` into the runtime
+          #   profile, components  the tool's install options: mise <tool>[profile=...,components=...]
+          #   home                 the tool's shared store: mise settings <tool>.rustup_home and
+          #                        <tool>.cargo_home under it, and the runtime's bin folder is
+          #                        the toolchain's own (<home>/rustup/toolchains/<version>-<triple>/bin)
+          readonly KNOWN_RUNTIME_SETTINGS='["global_packages", "profile", "components", "home"]'
+
+          # Declared runtimes, installed exactly as dPanel says the server's runtime
+          # installer does: OS packages, mise at dPanel's version and checksum with
+          # dPanel's environment, the mise plugin when there is one, system installs,
+          # then /opt/dpanel/runtimes/<name>/<version>/bin on PATH. A runtime whose tool
+          # is "" is not installed with mise (the image or the build provides it).
           install_runtimes() {
             BUILD_PATH=$DEFAULT_PATH
-            (($(spec '.runtimes | length') > 0)) || return 0
-            local ctr="$STATE/ctr" label sha
-            if [[ "$CONTAINER_ARCH" == arm64 ]]; then
-              label=arm64
-              sha=$MISE_SHA256_ARM64
-            elif [[ "$CONTAINER_ARCH" == amd64 ]]; then
-              label=x64
-              sha=$MISE_SHA256_AMD64
-            else
-              die "Runtimes can be installed on amd64 and arm64 only (this build runs on $CONTAINER_ARCH)."
-            fi
-            cat >"$ctr/mise-config.toml" <<'EOF'
+            (($(spec '[.runtimes[] | select(.tool != "")] | length') > 0)) || {
+              spec '.runtimes[] | select(.tool == "") | "dpanel-build: runtime \(.name) is not installed with mise; the image or the build provides it"'
+              return 0
+            }
+            local ctr="$STATE/ctr" label version sha
+            case "$CONTAINER_ARCH" in
+              arm64) label=arm64 ;;
+              amd64) label=x64 ;;
+              *) die "Runtimes can be installed on amd64 and arm64 only (this build runs on $CONTAINER_ARCH)." ;;
+            esac
+            version=$(spec .mise.version)
+            sha=$(spec ".mise.sha256.$CONTAINER_ARCH // \"\"")
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || die "dPanel's build has no mise checksum for $CONTAINER_ARCH."
+            {
+              cat <<'EOT'
           # Written by the dPanel build action, like the server's /etc/mise/config.toml:
           # prebuilt runtimes only, system installs only.
           [settings]
@@ -666,46 +732,68 @@ jobs:
           auto_install = false
           exec_auto_install = false
           not_found_auto_install = false
-          EOF
+          EOT
+              jq -r '.runtimes[] | select(.tool != "" and (.settings.home // "") != "")
+                | "\n[settings.\(.tool)]\nrustup_home = \(.settings.home + "/rustup" | tojson)\ncargo_home = \(.settings.home + "/cargo" | tojson)"' \
+                "$STATE/spec.json"
+            } >"$ctr/mise-config.toml"
             {
-              cat <<EOF
-          set -eu
-          export MISE_YES=1 MISE_EXPERIMENTAL=1 PATH='$DEFAULT_PATH'
-          curl -fsSL --retry 3 -o /usr/local/bin/mise.download 'https://github.com/jdx/mise/releases/download/v$MISE_VERSION/mise-v$MISE_VERSION-linux-$label'
-          echo '$sha  /usr/local/bin/mise.download' | sha256sum -c - >/dev/null || { echo 'The mise download does not match its pinned checksum.' >&2; exit 1; }
+              printf 'set -eu\n'
+              jq -r '.mise.env // {} | to_entries[] | select(.key != "PATH") | "export \(.key)=\(.value | tostring | @sh)"' "$STATE/spec.json"
+              cat <<EOT
+          export PATH='$DEFAULT_PATH'
+          triple="\$(uname -m)-unknown-linux-gnu"
+          curl -fsSL --retry 3 -o /usr/local/bin/mise.download 'https://github.com/jdx/mise/releases/download/v$version/mise-v$version-linux-$label'
+          echo '$sha  /usr/local/bin/mise.download' | sha256sum -c - >/dev/null || { echo 'The mise download does not match the checksum dPanel sent.' >&2; exit 1; }
           chmod 755 /usr/local/bin/mise.download && mv /usr/local/bin/mise.download /usr/local/bin/mise
           mkdir -p /etc/mise '$RUNTIME_ROOT'
           cp '$CTR_DIR/mise-config.toml' /etc/mise/config.toml && chmod 644 /etc/mise/config.toml
-          # Links a runtime's bin directories to <dir>/bin.
+          # dpanel_link <bin folders, one per line> <runtime folder>: <runtime folder>/bin.
           dpanel_link() {
-            bins=\$(cd / && mise bin-paths "\$1" | grep '^/' || true)
-            [ -n "\$bins" ] || { echo "mise reported no bin directory for \$1" >&2; exit 1; }
+            [ -n "\$1" ] || { echo "no bin folder for \$2" >&2; exit 1; }
             mkdir -p "\$2"
             rm -rf "\$2/bin"
-            if [ "\$(printf '%s\n' "\$bins" | wc -l)" -eq 1 ]; then
-              ln -sfn "\$bins" "\$2/bin"
+            if [ "\$(printf '%s\n' "\$1" | wc -l)" -eq 1 ]; then
+              [ -d "\$1" ] || { echo "the bin folder \$1 does not exist" >&2; exit 1; }
+              ln -sfn "\$1" "\$2/bin"
             else
               mkdir -p "\$2/bin"
-              printf '%s\n' "\$bins" | while IFS= read -r dir; do
+              printf '%s\n' "\$1" | while IFS= read -r dir; do
                 for file in "\$dir"/*; do
                   if [ -x "\$file" ] && [ ! -d "\$file" ]; then ln -sfn "\$file" "\$2/bin/\$(basename "\$file")"; fi
                 done
               done
             fi
           }
-          EOF
+          EOT
               jq -r --arg root "$RUNTIME_ROOT" '.runtimes[]
-                | (.name + "@" + .version) as $tool
-                | "echo \("installing " + $tool | @sh)",
-                  "(cd / && mise install --system \($tool | @sh))",
-                  "dpanel_link \($tool | @sh) \(($root + "/" + .name + "/" + .version) | @sh)"' "$STATE/spec.json"
+                | ($root + "/" + .name + "/" + .version) as $dir
+                | if .tool == "" then
+                    "echo \("runtime " + .name + " is not installed with mise; the image or the build provides it" | @sh)"
+                  else
+                    (.tool + "@" + .version) as $tool
+                    | ([(.settings.profile // empty | "profile=" + .),
+                        (.settings.components // empty | "components=" + join(","))]) as $options
+                    | (.tool + (if ($options | length) > 0 then "[" + ($options | join(",")) + "]" else "" end) + "@" + .version) as $install
+                    | "echo \("installing " + $install | @sh)",
+                      (if .plugin != null then "mise plugin install --force \(.tool | @sh) \((.plugin.url + "#" + .plugin.ref) | @sh)" else empty end),
+                      "(cd / && mise install --system \(if (.settings.home // "") != "" then "--force " else "" end)\($install | @sh))",
+                      (if (.settings.home // "") != "" then
+                         # home and version are validated: no quote, $ or backquote.
+                         "dpanel_link \"\(.settings.home)/rustup/toolchains/\(.version)-$triple/bin\" \($dir | @sh)"
+                       else
+                         "dpanel_link \"$(cd / && mise bin-paths \($tool | @sh) | grep \"^/\" || true)\" \($dir | @sh)"
+                       end),
+                      (.settings.global_packages // [] | .[] as $package
+                       | "(PATH=\(($dir + "/bin:") | @sh)\"$PATH\" npm install --global --no-fund --no-audit \($package | @sh))")
+                  end' "$STATE/spec.json"
             } >"$ctr/runtimes.sh"
             croot sh "$CTR_DIR/runtimes.sh" || die "Could not install the runtimes the definition declares."
             rm -f "$ctr/runtimes.sh" "$ctr/mise-config.toml"
             local prefix="" dir
             while IFS= read -r dir; do
               prefix="${prefix}${dir}:"
-            done < <(jq -r --arg root "$RUNTIME_ROOT" '.runtimes[] | $root + "/" + .name + "/" + .version + "/bin"' "$STATE/spec.json")
+            done < <(jq -r --arg root "$RUNTIME_ROOT" '.runtimes[] | select(.tool != "") | $root + "/" + .name + "/" + .version + "/bin"' "$STATE/spec.json")
             BUILD_PATH="${prefix}${DEFAULT_PATH}"
           }
 
@@ -796,7 +884,7 @@ jobs:
                 set -e
                 printf '::endgroup::\n'
                 if [[ -e "$STATE/cancelled" ]]; then
-                  die "dPanel stopped this build (it was cancelled, timed out or replaced). Nothing is uploaded."
+                  stop_cleanly
                 fi
                 if ((status != 0)); then
                   record_failure "$i" "$name" "$status" "$log_file"
@@ -950,7 +1038,7 @@ jobs:
             if [[ -e "$STATE/cancelled" ]]; then
               log "dPanel stopped this build; nothing to report"
               rm -rf "$STATE"
-              return 1
+              return 0
             fi
             local body="$STATE/tmp/result.json" status code allow_tail
             allow_tail=$(cat "$STATE/report_log_tail" 2>/dev/null || echo true)
@@ -982,6 +1070,12 @@ jobs:
                              + (if $tail and $f.log_tail != "" then {log_tail: $f.log_tail} else {} end))}' >"$body"
             fi
             code=$(client_result "$body")
+            if [[ "$code" == stopped ]]; then
+              printf '::notice::%s\n' "dPanel stopped this build before its result (cancelled, timed out or replaced by a newer deploy)."
+              set_output status stopped
+              rm -rf "$STATE"
+              return 0
+            fi
             set_output status "$status"
             if [[ "$status" == succeeded ]]; then
               set_output artifact-id "$DPANEL_ARTIFACT_ID"
@@ -1030,6 +1124,7 @@ jobs:
       # GitHub's own action, pinned to the full commit SHA of v7.0.2.
       - name: Upload the build
         id: upload
+        if: steps.prepare.outputs.stopped != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.prepare.outputs.artifact-name }}

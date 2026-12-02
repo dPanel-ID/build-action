@@ -25,6 +25,7 @@ EXPECTED = {
     "interpreted": ["./tests/examples/interpreted/dist/index.html", "./tests/examples/interpreted/dist/build.json"],
     "static": ["./tests/examples/static/bin/hello"],
     "jvm": ["./tests/examples/jvm/build/hello.jar"],
+    "runtimes": ["./tests/examples/runtimes/bin/hello-rs"],
 }
 
 
@@ -68,8 +69,8 @@ def main(case_file, record_file, zip_file, case):
             machine = struct.unpack_from("<H", head, 18)[0]
             assert head[4] == 2 and head[5] == 1 and machine == ELF_MACHINE, f"{member.name}: ELF machine {machine}"
             elf_files += 1
-    if case == "static":
-        assert elf_files >= 1, "the static case built no ELF file"
+    if case in ("static", "runtimes"):
+        assert elf_files >= 1, f"the {case} case built no ELF file"
     print(f"ok: {case} on {platform.machine()}: {len(names)} entries, {elf_files} ELF files, "
           f"sha256 {result['archive']['sha256']}")
 

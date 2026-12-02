@@ -16,26 +16,58 @@ BUILD_ID = "rb_selftest000000000001"
 NONCE = "c0ffee" * 10 + "abcd"
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 
+MISE = {
+    "version": "2026.11.6",
+    "sha256": {"amd64": "5fb74f80aab81e0a5ca20eb6414cc69b78ae0cab1deaeb521572ed26d8d4a6e3",
+               "arm64": "85dc0c3514151f8c950745f9cafaec424dd7f13f379108fb60adb1402394a3c1"},
+    "env": {"MISE_EXPERIMENTAL": "1", "MISE_YES": "1", "PHP_DPANEL_PREBUILT_ONLY": "1"},
+}
+
+
+def runtime(name, tool, version, plugin=None, packages=(), settings=None):
+    """One runtimes[] entry, as dPanel sends it (contract §1.3)."""
+    return {"name": name, "tool": tool, "version": version, "plugin": plugin,
+            "os_packages": {"manager": "apt", "packages": list(packages)}, "settings": settings or {}}
+
+
 CASES = {
     "interpreted": {
         "image": "ubuntu:24.04", "distro": "ubuntu", "distro_version": "24.04",
-        "runtimes": [{"name": "node", "version": "22.23.4"}],
+        "runtimes": [runtime("nodejs", "node", "22.23.4")],
         "steps": [{"name": "Versions", "commands": ["node --version"]},
                   {"name": "Build", "commands": ["node build.js", "test -s dist/index.html"]}],
     },
     "static": {
         "image": "debian:12", "distro": "debian", "distro_version": "12",
-        "runtimes": [{"name": "go", "version": "1.23.12"}],
+        "runtimes": [runtime("go", "go", "1.23.12")],
         "variables": [{"key": "CGO_ENABLED", "value": "0"}],
         "steps": [{"name": "Build", "commands": ["go build -trimpath -o bin/hello .", "./bin/hello"]}],
     },
     "jvm": {
         "image": "ubuntu:24.04", "distro": "ubuntu", "distro_version": "24.04",
-        "runtimes": [{"name": "java", "version": "temurin-21.0.13+9.0.LTS"}],
+        "runtimes": [runtime("java", "java", "temurin-21.0.13+9.0.LTS")],
         "steps": [{"name": "Compile", "commands": ["mkdir -p build/classes", "javac -d build/classes src/Hello.java"]},
                   {"name": "Package", "commands": [
                       "jar --create --file build/hello.jar --main-class Hello -C build/classes .",
                       "java -jar build/hello.jar"]}],
+    },
+    # A mise plugin, mise's environment, global packages, a toolchain with its
+    # own store, profile and components, and OS packages, all from dPanel.
+    "runtimes": {
+        "image": "ubuntu:24.04", "distro": "ubuntu", "distro_version": "24.04",
+        "runtimes": [
+            runtime("php", "php", "8.4.27",
+                    plugin={"url": "https://github.com/dPanel-ID/mise-php",
+                            "ref": "e0c7455217b10c0d87b555e1fb0bbcb431680d08"}),
+            runtime("nodejs", "node", "22.23.4", settings={"global_packages": ["pnpm"]}),
+            runtime("rust", "rust", "1.91.0", packages=["build-essential", "pkg-config", "libssl-dev"],
+                    settings={"home": "/usr/local/share/mise/rust", "profile": "minimal",
+                              "components": ["rustfmt", "clippy"]}),
+        ],
+        "steps": [{"name": "Versions", "commands": ["php -v", "pnpm --version", "rustc --version",
+                                                    "cargo --version", "rustfmt --version"]},
+                  {"name": "Build", "commands": ["mkdir -p bin", "rustc -O hello.rs -o bin/hello-rs",
+                                                 "./bin/hello-rs"]}],
     },
 }
 
@@ -60,7 +92,7 @@ def main(case, commit, out):
         "build_id": BUILD_ID, "application_id": "9001", "commit": commit, "ref": "refs/heads/main",
         "target": target, "strategy": "native", "image": spec["image"],
         "path": "/home/selftest/apps/example", "user": "selftest", "workdir": f"tests/examples/{case}",
-        "steps": spec["steps"], "variables": variables, "runtimes": spec["runtimes"],
+        "steps": spec["steps"], "variables": variables, "runtimes": spec["runtimes"], "mise": MISE,
         "artifact": {"name": f"dpanel-build-{BUILD_ID}-{case}-{ARCH}", "file": "dpanel-build.tar.gz",
                      "retention_days": 1, "max_bytes": 1073741824},
         "manifest": {"version": 1, "application_id": "9001", "build_id": BUILD_ID, "commit": commit,

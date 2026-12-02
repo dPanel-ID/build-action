@@ -10,3 +10,4 @@ variables, runtimes) in `tests/e2e_case.py`, run exactly like any other.
 | `interpreted` | files from an interpreter, no native code | a declared runtime is installed generically; packing and the workdir |
 | `static` | a statically linked binary | the binary is built for the runner's (target's) architecture |
 | `jvm` | a JAR (architecture-neutral) | a declared JDK runtime is installed generically |
+| `runtimes` | a binary linked by the system C toolchain | dPanel's runtime fields: a mise plugin, mise `env`, `global_packages`, `home`/`profile`/`components`, `os_packages` |
