@@ -101,6 +101,7 @@ class BuildActionTest(unittest.TestCase):
                 {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions"},
             ],
             "runtimes": [],
+            "mise": None,
             "artifact": {"name": f"dpanel-build-{BUILD_ID}", "file": "dpanel-build.tar.gz",
                          "retention_days": 1, "max_bytes": 1073741824},
             "manifest": {"version": 1, "application_id": "145", "build_id": BUILD_ID, "commit": self.commit,
@@ -321,15 +322,73 @@ class BuildActionTest(unittest.TestCase):
         failure = self.requests("/result")[0]["body"]["failure"]
         self.assertEqual((failure["step_index"], failure["step_name"]), (-1, "setup"))
 
-    def test_cancel_stops_without_upload(self):
+    def test_stopped_build_ends_cleanly_without_upload(self):
+        # 409 build_not_active (cancelled, timed out, superseded): stop at
+        # once, upload nothing, report nothing, and do not fail the job.
         port = self.start(self.claim([{"name": "Build", "commands": ["true"]}]), cancel_events=True)
         env = self.env(port)
         prepared = self.run_script("prepare", env)
-        self.assertNotEqual(prepared.returncode, 0)
-        self.assertIn("dPanel stopped this build", prepared.stdout)
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assertIn("::notice::dPanel stopped this build", prepared.stdout)
+        self.assertEqual(self.outputs().get("stopped"), "true")
         self.assertNotIn("archive-path", self.outputs())
-        self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "skipped"})
+        self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
         self.assertEqual(self.requests("/result"), [])
+
+    def test_result_for_a_superseded_build_ends_cleanly(self):
+        port = self.start(self.claim([]), result_error={"code": 409, "reason": "build_not_active"})
+        env = self.env(port)
+        self.assertEqual(self.run_script("prepare", env).returncode, 0)
+        reported = self.run_script("report", {**env, "DPANEL_UPLOAD_OUTCOME": "success", "DPANEL_ARTIFACT_ID": "7"})
+        self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
+        self.assertIn("::notice::dPanel stopped this build before its result", reported.stdout)
+        self.assertEqual(self.outputs().get("status"), "stopped")
+
+    def test_claim_retries_503_and_429(self):
+        # A claim that answered 503 bound nothing; 429 comes with Retry-After.
+        port = self.start(self.claim([]), claim_first=[
+            {"code": 503, "reason": "unavailable"},
+            {"code": 429, "reason": "rate_limited", "retry_after": 1}])
+        env = self.env(port, DPANEL_RETRY_SECONDS="60")
+        prepared = self.run_script("prepare", env)
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assertEqual(len(self.requests("/claim")), 3)
+
+    def test_runtime_without_mise_gets_its_os_packages(self):
+        claim = self.claim([{"name": "Build", "commands": ["file --version > file-version.txt"]}],
+                           runtimes=[{"name": "docker", "tool": "", "version": "27.5.1", "plugin": None,
+                                      "os_packages": {"manager": "apt", "packages": ["file"]}, "settings": {}}],
+                           mise=None)
+        port = self.start(claim)
+        prepared, archive = self.prepare_and_keep_archive(self.env(port))
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assertIn("runtime docker is not installed with mise", prepared.stdout)
+        with tarfile.open(archive) as tar:
+            self.assertTrue(tar.extractfile("./app/file-version.txt").read().startswith(b"file-"))
+
+    def test_runtime_refusals_before_any_build(self):
+        node = {"name": "nodejs", "tool": "node", "version": "22.23.4", "plugin": None,
+                "os_packages": {"manager": "apt", "packages": []}, "settings": {}}
+        mise = {"version": "2026.11.6", "sha256": {"amd64": "a" * 64, "arm64": "b" * 64}, "env": {"MISE_YES": "1"}}
+        cases = [
+            ({**node, "settings": {"global_packages": ["pnpm"], "prefix": "/opt/x"}}, mise,
+             "runtime settings this action does not know (nodejs.prefix)"),
+            (node, None, "declares runtimes but no valid mise"),
+            ({**node, "os_packages": {"manager": "dnf", "packages": ["gcc"]}}, mise, "A runtime in dPanel's build is not valid"),
+            ({**node, "plugin": {"url": "http://example.com/p", "ref": "main"}}, mise, "A runtime in dPanel's build is not valid"),
+            ({**node, "settings": {"components": "rustfmt"}}, mise, "A runtime setting in dPanel's build is not valid"),
+        ]
+        for runtime, mise_value, message in cases:
+            with self.subTest(message=message):
+                if self.server:
+                    self.server.shutdown()
+                    self.server.server_close()
+                port = self.start(self.claim([{"name": "Build", "commands": ["true"]}], runtimes=[runtime], mise=mise_value))
+                prepared = self.run_script("prepare", self.env(port))
+                self.assertNotEqual(prepared.returncode, 0)
+                self.assertIn(message, prepared.stdout)
+                self.assertNotIn("checked out", prepared.stdout)
 
     def test_link_leaving_the_application_is_refused(self):
         port = self.start(self.claim([{"name": "Build", "commands": ["ln -s /etc/passwd leak"]}]))

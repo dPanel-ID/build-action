@@ -38,7 +38,9 @@ class Mock:
     """State shared by the handler threads.
 
     case keys: claim (the claim answer's data), nonce, claim_error
-    ({"code", "reason", "error"}), cancel_events (bool), result_code.
+    ({"code", "reason", "error"}), claim_first (answers given, in order, to
+    the first claims: {"code", "reason", "retry_after"}), cancel_events
+    (bool), result_error ({"code", "reason"}).
     """
 
     def __init__(self, case, record, any_token=False):
@@ -72,8 +74,18 @@ def make_handler(mock):
             self.end_headers()
             self.wfile.write(data)
 
-        def fail(self, code, reason, error):
-            self.answer(code, {"code": code, "status": "failed", "error": error, "reason": reason})
+        def fail(self, code, reason, error, retry_after=None):
+            body = {"code": code, "status": "failed", "error": error, "reason": reason}
+            if code == 409 and reason == "build_not_active":
+                body["data"] = {"cancel": True}
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_GET(self):
             url = urlsplit(self.path)
@@ -120,6 +132,11 @@ def make_handler(mock):
             if set(body) != CLAIM_KEYS or not isinstance(body["workflow_version"], int) \
                     or set(body.get("runner") or {}) != {"os", "arch"}:
                 return self.fail(400, "bad_request", "The claim body does not match the contract.")
+            first = case.get("claim_first") or []
+            with mock.lock:
+                answer = first.pop(0) if first else None
+            if answer:
+                return self.fail(answer["code"], answer["reason"], "Try again.", answer.get("retry_after"))
             error = case.get("claim_error")
             if error:
                 return self.fail(error["code"], error["reason"], error["error"])
@@ -140,8 +157,7 @@ def make_handler(mock):
             if not ok:
                 return self.fail(400, "bad_request", "The event does not match the contract.")
             if case.get("cancel_events"):
-                return self.answer(409, {"code": 409, "status": "failed", "error": "The build was stopped.",
-                                         "reason": "build_not_active", "data": {"cancel": True}})
+                return self.fail(409, "build_not_active", "The build was stopped.")
             self.answer(200, {"code": 200, "status": "success",
                               "data": {"build_id": build_id, "status": "running", "cancel": False}})
 
@@ -159,9 +175,9 @@ def make_handler(mock):
                     and len(failure.get("log_tail", "").encode()) <= 8192
             if not ok or len(json.dumps(body)) > 16384:
                 return self.fail(400, "bad_request", "The result does not match the contract.")
-            code = case.get("result_code", 200)
-            if code != 200:
-                return self.fail(code, "artifact_refused", "The artifact was refused.")
+            error = case.get("result_error")
+            if error:
+                return self.fail(error["code"], error["reason"], "The result was refused.")
             self.answer(200, {"code": 200, "status": "success", "data": {"build_id": build_id, "status": status}})
 
     return Handler

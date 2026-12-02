@@ -65,15 +65,23 @@ requests never start it.
 4. **Build** inside a container of the target distribution (for example
    `ubuntu:24.04`), with your checkout at the same absolute path and as a
    user of the same name as on your server. Runtimes your definition declares
-   are installed with [mise](https://mise.jdx.dev) at a pinned version, the
-   same way dPanel installs them on servers. The build variables reach each
+   are installed exactly as dPanel describes its server installer: their OS
+   packages (apt), [mise](https://mise.jdx.dev) at the version and SHA-256
+   dPanel sends, with dPanel's mise environment, the runtime's mise plugin
+   when it has one, and the runtime's settings (see
+   [Runtime settings](#runtime-settings)). A setting the action does not
+   know fails the build rather than build something your server would not
+   run. A runtime that is not installed with mise (such as `docker`) is left
+   to the image or your build. The build variables reach each
    command from a 0600 file, never from a command line. Each step runs with
    `sh`, in order; the first failing command stops the build. Nothing is added,
    dropped or reordered.
 5. **Heartbeat.** A background loop tells dPanel the build is alive every 30
    seconds (at most every 60), so a long silent step is not mistaken for a
-   stalled build. If dPanel answers that the build was stopped, the action
-   stops at once and uploads nothing.
+   stalled build. If dPanel answers that the build was stopped (cancelled,
+   timed out, or replaced by a newer deploy), the action stops at once,
+   uploads and reports nothing, and ends the job without failing it (output
+   `stopped=true` / `status=stopped`).
 6. **Pack** the whole working tree, without `.git` and without the variables
    file, into one `dpanel-build.tar.gz`, with dPanel's manifest
    `.dpanel-build.json` at its root (see [The archive](#the-archive)).
@@ -108,11 +116,25 @@ builds on the server or stops the deploy, as you chose in Settings.
 
 | Output | Meaning |
 | --- | --- |
-| `status` | `succeeded` or `failed` |
+| `status` | `succeeded`, `failed`, or `stopped` (dPanel stopped or replaced the build) |
 | `artifact-id` | ID of the uploaded GitHub Actions artifact |
 | `artifact-digest` | SHA-256 of the artifact zip, as GitHub reports it |
 | `sha256` | SHA-256 of `dpanel-build.tar.gz`, the value servers check |
 | `size` | size of `dpanel-build.tar.gz` in bytes |
+
+## Runtime settings
+
+dPanel sends each declared runtime as its server installer (iac-modules
+`dpanel-runtime`) installs it: `tool` (the mise tool), the exact `version`,
+`plugin`, `os_packages` and `settings`, the installer's other variables for
+that runtime. The action applies these settings, with the installer's
+meaning, and refuses any other:
+
+| Setting | What the action does |
+| --- | --- |
+| `global_packages` | `npm install --global` each package into the runtime |
+| `profile`, `components` | install options of the tool: `mise install <tool>[profile=…,components=…]@<version>` |
+| `home` | the tool's shared store: mise settings `<tool>.rustup_home` and `<tool>.cargo_home` under it, and the runtime's bin folder is the toolchain's own, `<home>/rustup/toolchains/<version>-<triple>/bin`, as on the server |
 
 ## The archive
 
@@ -170,9 +192,11 @@ repositories.
   - the container image dPanel names for your target distribution, pulled
     from its public registry (for example `ubuntu:24.04`);
   - inside that container, the distribution's own packages (`ca-certificates
-    curl git xz-utils unzip libatomic1`) and, only when your definition
-    declares runtimes, mise `2026.11.6` from its GitHub release, checked
-    against a pinned SHA-256, and the runtimes mise installs.
+    curl git xz-utils unzip libatomic1` and the OS packages dPanel lists
+    for your runtimes) and, only when your definition declares runtimes,
+    mise from its GitHub release at the version dPanel sends, checked
+    against the SHA-256 dPanel sends, any mise plugin dPanel names (by URL
+    and commit), and the runtimes mise installs.
 - Your own build commands.
 
 ### What leaves your organisation, and to whom
@@ -235,11 +259,15 @@ scripts/render-inline.sh                   # after every change to dpanel-build.
 - `tests/mock_dpanel.py`: a mock of dPanel's runner API (claim, events,
   result) that checks the request shapes of the API contract.
 - `tests/test_dpanel_build.py`: the script against the mock, with real Docker:
-  success, failed step with a masked log tail, log tail turned off, refused
-  claim, wrong architecture, cancel, a link leaving the folder, failed upload,
-  bad inputs.
+  success, every value masked before any step, failed step with a masked log
+  tail, log tail turned off, refused claim, claim retried after 503 and 429,
+  wrong architecture, a stopped or superseded build ending cleanly, a runtime
+  without mise and its OS packages, runtime refusals (unknown setting, no mise,
+  other package manager, plain-HTTP plugin), a link leaving the folder, failed
+  upload, bad inputs.
 - `.github/workflows/self-test.yml`: on pull requests, the unit tests, then
   the real action (`uses: ./`) on `ubuntu-24.04` and `ubuntu-24.04-arm`
-  building three example definitions (`tests/examples`: an interpreted app,
-  a static binary, a JAR; test cases only), each checked from the
+  building four example definitions (`tests/examples`: an interpreted app,
+  a static binary, a JAR, and one exercising every runtime field; test cases
+  only), each checked from the
   downloaded artifact the way a server checks it.

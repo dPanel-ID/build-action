@@ -96,6 +96,7 @@ HEAD
       # GitHub's own action, pinned to the full commit SHA of v7.0.2.
       - name: Upload the build
         id: upload
+        if: steps.prepare.outputs.stopped != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.prepare.outputs.artifact-name }}
