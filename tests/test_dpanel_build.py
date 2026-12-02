@@ -36,6 +36,8 @@ DISTRO_VERSION = os.environ.get("DPANEL_TEST_DISTRO_VERSION", "24.04")
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
 OTHER_ARCH = "arm64" if ARCH == "amd64" else "amd64"
 SECRET = "s3cr3t-Value-42"
+# The claim's per-variable mask flag (contract §1.3).
+MASK_FLAG = "mask"
 APP_PATH = "/home/alice/apps/shop"
 
 
@@ -93,12 +95,18 @@ class BuildActionTest(unittest.TestCase):
             "target": target, "strategy": "native", "image": IMAGE, "path": APP_PATH, "user": "alice",
             "workdir": "app", "steps": steps,
             "variables": [
+                # No flag: masked (fail safe).
                 {"key": "GREETING", "value": "hello"},
-                {"key": "API_KEY", "value": SECRET},
-                {"key": "CGO_ENABLED", "value": "0"},
-                {"key": "PEM", "value": "-----BEGIN TEST KEY-----\nbXVsdGktbGluZS1zZWNyZXQ=\n-----END TEST KEY-----"},
-                {"key": "DPANEL_TARGET_ARCH", "value": target["arch"]},
-                {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions"},
+                {"key": "API_KEY", "value": SECRET, MASK_FLAG: True},
+                {"key": "CGO_ENABLED", "value": "0", MASK_FLAG: True},
+                {"key": "PEM", "value": "-----BEGIN TEST KEY-----\nbXVsdGktbGluZS1zZWNyZXQ=\n-----END TEST KEY-----",
+                 MASK_FLAG: True},
+                # A flag that is not a boolean: masked (fail safe).
+                {"key": "ODD_FLAG", "value": "odd-flag-value", MASK_FLAG: "false"},
+                # dPanel's public platform facts, and any variable it marks false.
+                {"key": "DPANEL_TARGET_ARCH", "value": target["arch"], MASK_FLAG: False},
+                {"key": "DPANEL_BUILD_ENVIRONMENT", "value": "github_actions", MASK_FLAG: False},
+                {"key": "PUBLIC_NAME", "value": "public-shop-name", MASK_FLAG: False},
             ],
             "runtimes": [],
             "mise": None,
@@ -241,31 +249,43 @@ class BuildActionTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "state")))
 
     def assert_every_value_masked(self, stdout):
-        """Every build variable value of 4 characters or more, each line of
-        it, is registered with ::add-mask:: before the first step runs."""
+        """Every build variable dPanel marks to mask, or does not mark, is
+        registered with ::add-mask:: (each line of 4 characters or more)
+        before the first step runs; the ones it marks false are not."""
         lines = stdout.splitlines()
         first_step = next(i for i, line in enumerate(lines) if line.startswith("::group::"))
         masks = {line[len("::add-mask::"):] for line in lines[:first_step] if line.startswith("::add-mask::")}
-        expected = set()
+        expected, readable = set(), set()
         for variable in self.claim([])["variables"]:
-            for line in variable["value"].split("\n"):
-                if len(line) >= 4:
-                    expected.add(line)
-        self.assertTrue(expected)
+            target = readable if variable.get(MASK_FLAG, True) is False else expected
+            target.update(line for line in variable["value"].split("\n") if len(line) >= 4)
+        self.assertTrue(expected and readable)
         self.assertLessEqual(expected, masks, f"not masked: {sorted(expected - masks)}")
-        # dPanel's own facts too, and both lines of a multi-line value.
-        self.assertIn(ARCH, masks)
-        self.assertIn("github_actions", masks)
+        self.assertFalse(readable & masks, f"masked although marked false: {sorted(readable & masks)}")
+        # Both lines of a multi-line value; no flag and a non-boolean flag mask.
         self.assertIn("-----BEGIN TEST KEY-----", masks)
         self.assertIn("bXVsdGktbGluZS1zZWNyZXQ=", masks)
+        self.assertIn("hello", masks)
+        self.assertIn("odd-flag-value", masks)
+        # dPanel's public platform facts stay readable.
+        self.assertNotIn(ARCH, masks)
+        self.assertNotIn("github_actions", masks)
         # Too short to mask: masking "0" would blank every 0 in the log.
         self.assertNotIn("0", masks)
+        # Readable values are really readable in the log.
+        self.assertIn(f"/{ARCH}/glibc/", stdout)
+
+    def assert_tokens_masked(self, stderr):
+        """Every OIDC token the action fetched is registered with ::add-mask::."""
+        self.assertRegex(stderr, r"::add-mask::test-oidc-token-\d+")
 
     def test_every_value_is_masked_before_any_step(self):
         port = self.start(self.claim([{"name": "Build", "commands": ["true"]}]))
         prepared = self.run_script("prepare", self.env(port))
         self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
         self.assert_every_value_masked(prepared.stdout)
+        self.assert_tokens_masked(prepared.stderr)
+        self.assertIn("::add-mask::ghs_testtoken0123456789", prepared.stdout)
 
     def test_failed_step_reports_masked_tail(self):
         steps = [{"name": "Install", "commands": ["true"]},
